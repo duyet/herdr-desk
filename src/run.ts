@@ -26,6 +26,13 @@ import { briefReason, noticeBody, notify, resolveNotify } from './notify'
 import { assembleManagerPrompt, taskVars } from './prompt'
 import { HERDR_AGENT_KINDS } from './schema'
 import { claimEvents, restoreEvents } from './watch'
+import {
+  hasLiveAgentIn,
+  isStaleCheckoutError,
+  refreshStaleManagerWorktree,
+  type StaleCheckout,
+  staleCheckoutForTask,
+} from './worktree-refresh'
 
 type RunResult = {
   skipped?: string
@@ -388,6 +395,7 @@ async function execute(
       task,
       label,
       repo,
+      allAgents,
     )
     const paneId = child.paneId
     const childWorkspaceId = child.workspaceId
@@ -569,36 +577,69 @@ export async function spawnDeskWorktree(
   task: TaskConfig,
   label: string,
   repo: string,
+  agents: ListedAgent[] = [],
 ): Promise<{ paneId: string; workspaceId: string }> {
   const branch = deskWorktreeBranch(task)
   const base = await resolveBaseRef(repo)
+  const openArgs = [
+    'worktree',
+    'open',
+    '--workspace',
+    parentWorkspaceId,
+    '--branch',
+    branch,
+    '--label',
+    label,
+    '--no-focus',
+  ]
+  const createArgs = [
+    'worktree',
+    'create',
+    '--workspace',
+    parentWorkspaceId,
+    '--branch',
+    branch,
+    '--base',
+    base,
+    '--label',
+    label,
+    '--no-focus',
+  ]
   let created: unknown
+  let openError: unknown
   try {
-    created = await herdrCall([
-      'worktree',
-      'open',
-      '--workspace',
-      parentWorkspaceId,
-      '--branch',
-      branch,
-      '--label',
-      label,
-      '--no-focus',
-    ])
-  } catch {
-    created = await herdrCall([
-      'worktree',
-      'create',
-      '--workspace',
-      parentWorkspaceId,
-      '--branch',
-      branch,
-      '--base',
-      base,
-      '--label',
-      label,
-      '--no-focus',
-    ])
+    created = await herdrCall(openArgs)
+  } catch (err) {
+    openError = err
+    try {
+      created = await herdrCall(createArgs)
+    } catch (createError) {
+      // A stale manager checkout blocks both open and create. Back it up, close
+      // its workspace, remove it, then open a fresh one — so a crashed tick is
+      // self-healing instead of failing forever before the playbook starts.
+      if (
+        !isStaleCheckoutError(openError) &&
+        !isStaleCheckoutError(createError)
+      ) {
+        throw createError
+      }
+      let stale: StaleCheckout | undefined
+      try {
+        stale = staleCheckoutForTask(
+          await herdrCall(['worktree', 'list', '--cwd', repo]),
+          task.id,
+        )
+      } catch {
+        throw createError
+      }
+      if (!stale || hasLiveAgentIn(agents, stale.path)) throw createError
+      const notes = await refreshStaleManagerWorktree(repo, stale)
+      if (notes.length === 0) throw createError
+      console.error(
+        `herdr-desk: refreshed stale ${branch}: ${notes.join(', ')}`,
+      )
+      created = await herdrCall(createArgs)
+    }
   }
   const pane = pickPane(created)
   return { paneId: pane.paneId, workspaceId: pane.workspaceId }
