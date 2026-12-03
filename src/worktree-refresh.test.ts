@@ -6,6 +6,7 @@ import type { ListedAgent } from './herdr'
 import {
   hasLiveAgentIn,
   isStaleCheckoutError,
+  refreshStaleManagerWorktree,
   staleCheckoutForTask,
   taskSlug,
 } from './worktree-refresh'
@@ -118,5 +119,64 @@ describe('hasLiveAgentIn', () => {
     expect(hasLiveAgentIn([agent(path, 'done')], path)).toBe(false)
     expect(hasLiveAgentIn([agent('/repo', 'working')], path)).toBe(false)
     expect(hasLiveAgentIn([{ name: 'x' }], path)).toBe(false)
+  })
+})
+
+describe('refreshStaleManagerWorktree', () => {
+  const git = (cwd: string, ...args: string[]) => {
+    const r = Bun.spawnSync(['git', ...args], { cwd, stderr: 'pipe' })
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+    return r.stdout.toString().trim()
+  }
+
+  /** A master-only repo, and a stale manager checkout with one unpushed commit. */
+  function masterRepo() {
+    const root = mkdtempSync(join(tmpdir(), 'herdr-refresh-git-'))
+    const origin = join(root, 'origin.git')
+    const repo = join(root, 'repo')
+    const wt = join(root, 'wt')
+    git(root, 'init', '-q', '--bare', '-b', 'master', origin)
+    git(root, 'clone', '-q', origin, repo)
+    for (const [k, v] of [
+      ['user.email', 'desk@test'],
+      ['user.name', 'desk'],
+    ]) {
+      git(repo, 'config', k, v)
+    }
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'base')
+    git(repo, 'push', '-q', 'origin', 'master')
+    git(repo, 'worktree', 'add', '-q', '-b', branch, wt)
+    git(wt, 'commit', '-q', '--allow-empty', '-m', 'unpushed manager work')
+    return { root, origin, repo, hit: { path: wt, branch } }
+  }
+
+  const noHerdr = async () => null
+
+  test('backs up unpushed work against the repo base ref before removing it', async () => {
+    const { root, origin, repo, hit } = masterRepo()
+    try {
+      const notes = await refreshStaleManagerWorktree(
+        repo,
+        hit,
+        'origin/master',
+        noHerdr,
+      )
+      expect(notes.some((n) => n.startsWith('backed up backup/'))).toBe(true)
+      expect(git(origin, 'branch', '--list', 'backup/*')).toContain('backup/')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('refuses, and keeps the branch, when the base ref does not exist', async () => {
+    const { root, repo, hit } = masterRepo()
+    try {
+      await expect(
+        refreshStaleManagerWorktree(repo, hit, 'origin/main', noHerdr),
+      ).rejects.toThrow(/unpushed commits/)
+      expect(git(repo, 'branch', '--list', branch)).toContain(branch)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

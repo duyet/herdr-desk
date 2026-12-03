@@ -111,6 +111,7 @@ function dateStamp(): string {
 export async function refreshStaleManagerWorktree(
   repo: string,
   hit: StaleCheckout,
+  baseRef: string,
   herdr: (args: string[]) => Promise<unknown> = herdrCall,
 ): Promise<string[]> {
   const notes: string[] = []
@@ -118,10 +119,17 @@ export async function refreshStaleManagerWorktree(
 
   const ahead = await run(
     'git',
-    ['rev-list', '--count', 'origin/main..HEAD'],
+    ['rev-list', '--count', `${baseRef}..HEAD`],
     hit.path,
   )
-  if (ahead.ok && /^[1-9]\d*$/.test(ahead.out)) {
+  // A count that cannot be read is not zero: removing the checkout now could
+  // drop commits nobody pushed, so refuse and let the fire fail loudly.
+  if (!ahead.ok) {
+    throw new Error(
+      `cannot tell whether ${hit.branch} has unpushed commits: ${ahead.out}`,
+    )
+  }
+  if (/^[1-9]\d*$/.test(ahead.out)) {
     const backup = `backup/${taskSlug(hit.branch)}-${dateStamp()}`
     const push = await run(
       'git',

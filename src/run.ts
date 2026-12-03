@@ -679,8 +679,9 @@ export async function spawnDeskWorktree(
   agents: ListedAgent[] = [],
 ): Promise<{ paneId: string; workspaceId: string }> {
   const branch = deskWorktreeBranch(task)
+  const base = await resolveBaseRef(repo)
   try {
-    return await openWorktree(parentWorkspaceId, branch, label, repo)
+    return await openWorktree(parentWorkspaceId, branch, label, repo, base)
   } catch (err) {
     // A stale manager checkout blocks both open and create. Back it up, close
     // its workspace, remove it, then open a fresh one, so a crashed tick heals
@@ -691,10 +692,10 @@ export async function spawnDeskWorktree(
       task.id,
     )
     if (!stale || hasLiveAgentIn(agents, stale.path)) throw err
-    const notes = await refreshStaleManagerWorktree(repo, stale)
+    const notes = await refreshStaleManagerWorktree(repo, stale, base)
     if (notes.length === 0) throw err
     console.error(`herdr-desk: refreshed stale ${branch}: ${notes.join(', ')}`)
-    return openWorktree(parentWorkspaceId, branch, label, repo)
+    return openWorktree(parentWorkspaceId, branch, label, repo, base)
   }
 }
 
