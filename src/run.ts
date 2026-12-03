@@ -28,6 +28,12 @@ import { briefReason, noticeBody, notify, resolveNotify } from './notify'
 import { assembleManagerPrompt, taskVars } from './prompt'
 import { track } from './usage'
 import { claimEvents, restoreEvents } from './watch'
+import {
+  hasLiveAgentIn,
+  isStaleCheckoutError,
+  refreshStaleManagerWorktree,
+  staleCheckoutForTask,
+} from './worktree-refresh'
 
 type RunResult = {
   skipped?: string
@@ -441,6 +447,7 @@ async function promptOrSpawn(
       task,
       label,
       repo,
+      allAgents,
     )
     track({ kind: 'child.spawned', repo, task: task.id, agent: kind })
     const paneId = child.paneId
@@ -669,8 +676,26 @@ export async function spawnDeskWorktree(
   task: TaskConfig,
   label: string,
   repo: string,
+  agents: ListedAgent[] = [],
 ): Promise<{ paneId: string; workspaceId: string }> {
-  return openWorktree(parentWorkspaceId, deskWorktreeBranch(task), label, repo)
+  const branch = deskWorktreeBranch(task)
+  try {
+    return await openWorktree(parentWorkspaceId, branch, label, repo)
+  } catch (err) {
+    // A stale manager checkout blocks both open and create. Back it up, close
+    // its workspace, remove it, then open a fresh one, so a crashed tick heals
+    // itself instead of failing forever before the playbook starts.
+    if (!isStaleCheckoutError(err)) throw err
+    const stale = staleCheckoutForTask(
+      await herdrCall(['worktree', 'list', '--cwd', repo]),
+      task.id,
+    )
+    if (!stale || hasLiveAgentIn(agents, stale.path)) throw err
+    const notes = await refreshStaleManagerWorktree(repo, stale)
+    if (notes.length === 0) throw err
+    console.error(`herdr-desk: refreshed stale ${branch}: ${notes.join(', ')}`)
+    return openWorktree(parentWorkspaceId, branch, label, repo)
+  }
 }
 
 /** Re-open `branch` under the project Space, or create it from the base ref. */
