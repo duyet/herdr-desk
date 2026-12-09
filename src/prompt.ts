@@ -19,8 +19,6 @@ export function taskVars(opts: {
   repo: string
   day: string
   runDir: string
-  workspaceId?: string
-  paneId?: string
   /** What woke this run. Absent means a cron slot. */
   trigger?: 'manual' | 'event'
   /** Events claimed for this run. Empty on every run that is not event-driven. */
@@ -47,8 +45,6 @@ export function taskVars(opts: {
     childPromptPath: promptPath('child'),
     extraPath: extra.path ?? '',
     extraBody: extra.text,
-    workspaceId: opts.workspaceId ?? '',
-    paneId: opts.paneId ?? '',
     deskName: opts.config.name,
     // Absolute path to this plugin's CLI. The manager runs in a worktree with
     // its own PATH, where `herdr-desk` is usually not on it — a prompt that

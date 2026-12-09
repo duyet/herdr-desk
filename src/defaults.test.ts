@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { launchKind } from './agents'
 import { DEFAULT_AGENT } from './config'
 import { applyDefaults } from './defaults'
 
@@ -81,11 +82,12 @@ describe('manager agent names', () => {
 })
 
 describe('agent selection', () => {
-  test('a config that never mentioned the agent keeps running grok', () => {
-    // Why: 0.1.x defaulted to grok. Changing the default rung would silently
-    // switch every existing repo's agent on upgrade, which is not back-compat.
+  test('a config that never mentioned the agent runs one the desk can start', () => {
+    // Why: the herdr build defaulted to grok, which the desk has no launch line
+    // for. A default it cannot start would fail every fire of such a repo.
     const t = applyDefaults({ name: 'acme' }, '/tmp/acme').tasks[0]
-    expect(t.agent.ladder).toEqual(['grok'])
+    expect(t.agent.ladder).toEqual(['claude'])
+    expect(launchKind(t.agent.ladder)).toBe('claude')
     expect(t.agent.permission).toBe('default')
   })
 

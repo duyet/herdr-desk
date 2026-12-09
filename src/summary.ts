@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { launchArgv, launchKind } from './agents'
 import {
   DESK_ROOT,
   type LoadedDesk,
@@ -7,15 +8,11 @@ import {
   type TaskConfig,
 } from './config'
 import { dayKey } from './day'
-import {
-  herdrCall,
-  listedWorkspaces,
-  namedAgents,
-  projectWorkspaceForRepo,
-} from './herdr'
 import { historyPath, type RunRecord } from './history'
+import { type Host, projectWorkspaceForRepo, promptLine } from './host'
 import { interpolate } from './interpolate'
 import { pluginStateDir } from './paths'
+import { rexHost } from './rex'
 import { managerToPrompt, runDirFor, spawnDeskWorktree } from './run'
 import { deskSlug } from './text'
 
@@ -216,53 +213,49 @@ export function summaryTask(config: LoadedDesk): TaskConfig {
 }
 
 /**
- * Deliver a prompt through the same Herdr path a job fire uses: prompt the
- * summary agent if Herdr still holds its name, otherwise open its worktree
- * under the project Space, start the first rung, and prompt it.
+ * Deliver a prompt through the same path a job fire uses: prompt the summary
+ * agent while it runs, otherwise open its worktree, start the first rung with
+ * the prompt, and leave it running in the repo's session.
  *
- * Never `agent start` a name Herdr already holds (`agent_name_taken`), and
- * nothing here touches the hub or the run ledger.
+ * Nothing here touches the hub or the run ledger.
  */
 export async function handToAgent(opts: {
   config: LoadedDesk
   repo: string
   prompt: string
+  host?: Host
 }): Promise<{ agent: string; how: 'prompted' | 'spawned' }> {
+  const host = opts.host ?? rexHost()
   const task = summaryTask(opts.config)
-  const listed = listedWorkspaces(await herdrCall(['workspace', 'list']))
-  const project = projectWorkspaceForRepo(listed, {
+  const state = await host.state()
+  const project = projectWorkspaceForRepo(state.workspaces, {
     repo: opts.repo,
     name: opts.config.name,
   })
   if (!project) {
     throw new Error(
-      `no open Herdr session for ${opts.config.name} (${opts.repo}); open it, or use --dry-run`,
+      `no open rex session for ${opts.config.name} (${opts.repo}); open one in the repo, or use --dry-run`,
     )
   }
-  const agents = namedAgents(await herdrCall(['agent', 'list']))
-  const registered = managerToPrompt(agents, listed, task)
-  if (registered) {
-    await herdrCall(['agent', 'prompt', registered, opts.prompt])
-    return { agent: registered, how: 'prompted' }
+  const dir = runDirFor(opts.repo, task, dayKey())
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'summary-prompt.md')
+  writeFileSync(file, opts.prompt)
+  const live = managerToPrompt(state.agents, task)
+  if (live) {
+    await host.prompt(live, promptLine(file))
+    return { agent: live.name, how: 'prompted' }
   }
-  const child = await spawnDeskWorktree(
-    project.workspaceId,
-    task,
-    `${opts.config.name} summary`,
-    opts.repo,
-  )
-  await Bun.sleep(2000)
-  await herdrCall([
-    'agent',
-    'start',
-    task.agentName,
-    '--kind',
-    task.agent.ladder[0],
-    '--pane',
-    child.paneId,
-    '--timeout',
-    String(task.agent.timeoutMs ?? 180000),
-  ])
-  await herdrCall(['agent', 'prompt', task.agentName, opts.prompt])
+  const checkout = await spawnDeskWorktree(task, opts.repo, state.agents)
+  await host.startAgent({
+    workspaceId: project.id,
+    name: task.agentName,
+    cwd: checkout,
+    argv: launchArgv(
+      launchKind(task.agent.ladder),
+      promptLine(file),
+      task.agent.permission,
+    ),
+  })
   return { agent: task.agentName, how: 'spawned' }
 }

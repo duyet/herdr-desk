@@ -10,7 +10,6 @@ import {
   formatCleanup,
   formatResult,
   planCleanup,
-  planWorkspaces,
 } from './cleanup'
 import { listBundledTasks, loadDeskConfig, resolveTask } from './config'
 import { explainConfig, explainTasks, showConfig } from './configShow'
@@ -23,15 +22,10 @@ import {
 } from './daemon'
 import { collect, dashboardJson, render } from './dashboard'
 import { dayKey } from './day'
-import {
-  DEFAULT_DASHBOARD_PORT,
-  deskCard,
-  parseInvocation,
-  waitForKey,
-} from './deskCard'
+import { DEFAULT_DASHBOARD_PORT, deskCard } from './deskCard'
 import { discoverAll, discoverDesks, formatScan } from './discover'
-import { defaultHerdrBin } from './herdr'
 import { formatHistory, loadRuns, loadRunsSince } from './history'
+import { agentNamed } from './host'
 import { serve } from './http'
 import { formatHub, publish, snapshot } from './hub'
 import { countParts, insightsOf } from './insights'
@@ -74,7 +68,9 @@ import {
   writeCache,
 } from './registry'
 import { collectReports, REPORT_FILE, sendReports } from './report'
-import { childBranch, deskWorktreeBranch, openWorktree, runTask } from './run'
+import { rexHost } from './rex'
+import { rexInstall } from './rexInstall'
+import { openChildWorktree, runTask, startChildAgent } from './run'
 import { scheduleLabel } from './schedule'
 import { SCHEMA_PATH, SCHEMA_URL } from './schema'
 import { writeContext } from './sessions/context'
@@ -114,9 +110,9 @@ import {
   checkForUpdate,
   installedVersion,
   loadCheckState,
+  PLUGIN_ROOT,
   releaseUpdateLock,
   saveLastCheck,
-  tagOf,
   takeUpdateLock,
   updateStatusLine,
 } from './update'
@@ -132,13 +128,13 @@ import {
 import { oneWatchedTask, watchedRows } from './watchTarget'
 
 function usage(): never {
-  console.log(`herdr-desk — Herdr plugin. Each repo is .herdr-desk.json; the daemon picks them up.
+  console.log(`herdr-desk — scheduled repo managers under rex. Each repo is .herdr-desk.json; the daemon picks them up.
 
   herdr-desk scan
   herdr-desk validate
   herdr-desk check [PATH] [--json]
   herdr-desk init [PATH] [--json]
-  herdr-desk here [--repo DIR] [--wait]
+  herdr-desk here [--repo DIR]
   herdr-desk config show   [--repo DIR]
   herdr-desk config explain [--repo DIR] [--tasks]
   herdr-desk status
@@ -158,14 +154,17 @@ function usage(): never {
   herdr-desk watch test --repo DIR [--task ID]
   herdr-desk watch reset [--repo DIR] [--task ID]
   herdr-desk cleanup [--dry-run]
-  herdr-desk child JOB ITEM --workspace ID [--repo DIR] [--base REF]
+  herdr-desk child JOB ITEM [--repo DIR] [--base REF] [--start NAME --prompt FILE]
+  herdr-desk agents
+  herdr-desk tell AGENT TEXT
+  herdr-desk close AGENT
   herdr-desk last
   herdr-desk sessions index
   herdr-desk sessions [--repo DIR] [--agent NAME] [--since 7d]
   herdr-desk context --repo DIR
   herdr-desk start | stop | daemon
   herdr-desk tick
-  herdr-desk on-focus
+  herdr-desk rex-install
   herdr-desk run [JOB] --repo DIR
   herdr-desk tasks
   herdr-desk notify MESSAGE [--repo DIR] [--label TEXT]
@@ -611,17 +610,7 @@ async function main() {
   }
 
   if (cmd === 'here') {
-    // The workspace Herdr invoked this for, from the env it injected. `--repo`
-    // overrides it so the card can be run by hand from any directory.
-    console.log(
-      await deskCard(parseInvocation(process.env), {
-        override: arg('--repo', argv),
-      }),
-    )
-    // `--wait` is the popup entrypoint: Herdr closes a popup the moment its
-    // command exits, so the card would flash past unread. A no-op without a
-    // TTY, which is every action log and every test.
-    if (argv.includes('--wait')) await waitForKey()
+    console.log(await deskCard({ repo: arg('--repo', argv) }))
     return
   }
 
@@ -707,14 +696,6 @@ async function main() {
         `${failed.length} desk(s) skipped: unreadable config (desk scan)`,
       )
     }
-    const orphans = await planWorkspaces(
-      desks.map((d) => ({ repo: d.repo, tasks: d.config.tasks })),
-    )
-    if (orphans.items.length) {
-      console.log(
-        `${orphans.items.length} orphan lane workspace(s): reclaimed next tick, or \`herdr-desk cleanup\``,
-      )
-    }
     console.log(updateStatusLine(loadCheckState(), autoUpdateEnabled()))
     return
   }
@@ -790,31 +771,90 @@ async function main() {
 
   if (cmd === 'child') {
     const repo = resolve(arg('--repo', argv) ?? process.cwd())
-    const workspace = arg('--workspace', argv)
     const base = arg('--base', argv)
-    const skip = new Set([arg('--repo', argv), workspace, base])
+    const name = arg('--start', argv)
+    const promptPath = arg('--prompt', argv)
+    const skip = new Set([arg('--repo', argv), base, name, promptPath])
     const [job, item] = argv
       .slice(1)
       .filter((a) => !a.startsWith('--') && !skip.has(a))
-    if (!job || !item || !workspace) {
+    if (!job || !item || Boolean(name) !== Boolean(promptPath)) {
       console.log(
-        'usage: herdr-desk child JOB ITEM --workspace ID [--repo DIR] [--base REF]',
+        'usage: herdr-desk child JOB ITEM [--repo DIR] [--base REF] [--start NAME --prompt FILE]',
       )
       process.exit(2)
     }
-    const config = loadDeskConfig(repo)
-    const task = resolveTask(config, job)
-    const branch = childBranch(task, item)
-    const opened = await openWorktree(
-      workspace,
-      branch,
-      // One token after the desk name, like a manager's label, so an emptied
-      // child Space reads as a desk lane: `chmonitor local:babysit--issue-42`.
-      `${config.name} ${task.id}${branch.slice(deskWorktreeBranch(task).length)}`,
+    const task = resolveTask(loadDeskConfig(repo), job)
+    const opened = await openChildWorktree(repo, task, item, base)
+    if (!name || !promptPath) {
+      console.log(JSON.stringify(opened))
+      return
+    }
+    const agent = await startChildAgent({
       repo,
-      base,
-    )
-    console.log(JSON.stringify({ branch, ...opened }))
+      task,
+      name,
+      cwd: opened.path,
+      promptPath,
+    })
+    console.log(JSON.stringify({ ...opened, name, agent }))
+    return
+  }
+
+  if (cmd === 'agents') {
+    // The desk's agents on this machine: what a manager checks before it
+    // starts a child, so a child already on the item is re-prompted instead.
+    const { agents, workspaces } = await rexHost().state()
+    const session = (id: string) =>
+      workspaces.find((w) => w.id === id)?.label ?? id
+    if (!agents.length) console.log('no desk agents running')
+    for (const a of agents) {
+      console.log(`${a.name}\t${session(a.workspaceId)}\t${a.cwd ?? ''}`)
+    }
+    return
+  }
+
+  if (cmd === 'close') {
+    const name = argv[1]
+    if (!name) {
+      console.log('usage: herdr-desk close AGENT')
+      process.exit(2)
+    }
+    const host = rexHost()
+    const agent = agentNamed((await host.state()).agents, name)
+    if (!agent) {
+      console.error(`no running agent named ${name}`)
+      process.exit(1)
+    }
+    await host.closeAgent(agent)
+    console.log(`closed ${name}`)
+    return
+  }
+
+  if (cmd === 'tell') {
+    // How a child reports to its manager: one line typed into the manager's
+    // terminal, found by name wherever it runs.
+    const [name, ...words] = argv.slice(1)
+    const text = words.join(' ').trim()
+    if (!name || !text) {
+      console.log('usage: herdr-desk tell AGENT TEXT')
+      process.exit(2)
+    }
+    const host = rexHost()
+    const agent = agentNamed((await host.state()).agents, name)
+    if (!agent) {
+      console.error(`no running agent named ${name}`)
+      process.exit(1)
+    }
+    await host.prompt(agent, text)
+    return
+  }
+
+  if (cmd === 'rex-install') {
+    const r = rexInstall(PLUGIN_ROOT)
+    console.log(`${r.changed ? 'wrote' : 'kept'} ${r.path}`)
+    console.log(r.check.output)
+    if (!r.check.ok) process.exit(1)
     return
   }
 
@@ -987,7 +1027,7 @@ async function main() {
         ? 'not started: an update is in progress'
         : r.already
           ? `already running (pid ${r.pid})`
-          : `started pid ${r.pid}`,
+          : 'started in the rex session desk',
     )
     return
   }
@@ -1005,19 +1045,6 @@ async function main() {
   if (cmd === 'tick') {
     const n = await tickOnce()
     console.log(`fired ${n}`)
-    return
-  }
-
-  if (cmd === 'on-focus') {
-    await discoverDesks()
-    const r = startDaemon()
-    console.log(
-      r.updating
-        ? 'not started: an update is in progress'
-        : r.already
-          ? `daemon pid ${r.pid}`
-          : `started pid ${r.pid}`,
-    )
     return
   }
 
@@ -1240,10 +1267,9 @@ async function main() {
   }
 
   if (cmd === 'update' || cmd === 'upgrade') {
-    const state = loadCheckState()
     const check = await checkForUpdate()
     const what = `${check.installed} -> ${check.latest}`
-    const blocked = blockedBy(check, state)
+    const blocked = blockedBy(check)
     const showChanges = () => {
       for (const line of check.changes ?? []) console.log(`  ${line}`)
     }
@@ -1280,28 +1306,25 @@ async function main() {
     takeUpdateLock()
     stopDaemon()
     const res = await applyUpdate(check.source, check.installed, check.latest)
-    // Release first: the start action itself honours the lock.
+    // Release first: start honours the lock.
     releaseUpdateLock()
-    const start = Bun.spawnSync(
-      [defaultHerdrBin(), 'plugin', 'action', 'invoke', 'herdr-desk.start'],
-      { stdout: 'pipe', stderr: 'pipe' },
-    )
+    let restart: string | undefined
+    try {
+      startDaemon()
+    } catch (err) {
+      restart = err instanceof Error ? err.message : String(err)
+    }
     if (!res.ok) {
       const back = res.rolledBack ? `, rolled back to ${check.installed}` : ''
-      saveLastCheck(new Date(), `fail ${what}${back}: ${res.error}`, {
-        rolledBackTo: res.rolledBack ? tagOf(check.installed) : undefined,
-      })
+      saveLastCheck(new Date(), `fail ${what}${back}: ${res.error}`)
       console.error(`update ${what} failed${back}: ${res.error}`)
       process.exit(1)
     }
     saveLastCheck(new Date(), `updated ${what}`, {
       failedVersion: undefined,
-      rolledBackTo: undefined,
     })
-    if (start.exitCode !== 0) {
-      console.error(
-        `updated ${what}, but restart failed: ${start.stderr.toString().trim()}`,
-      )
+    if (restart) {
+      console.error(`updated ${what}, but restart failed: ${restart}`)
       process.exit(1)
     }
     console.log(`updated ${what}`)

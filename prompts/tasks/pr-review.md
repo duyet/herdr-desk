@@ -57,13 +57,11 @@ Do not put secrets in these files.
 
    ```
    git fetch origin
-   {{deskBin}} child {{taskId}} pr-<n> --workspace "{{workspaceId}}" --repo "{{repo}}" --base origin/<head-ref>
-   herdr agent start hd-pr-<n> --kind {{kind}} --pane <pane>
-   herdr agent prompt hd-pr-<n> <child prompt>
+   {{deskBin}} child {{taskId}} pr-<n> --repo "{{repo}}" --base origin/<head-ref> --start hd-pr-<n> --prompt <child prompt file>
    ```
 
    `--base origin/<head-ref>` puts the child on the PR's code, which is what
-   a review needs. Check `herdr worktree list` and `herdr agent list` first: a
+   a review needs. Check `git worktree list` and `{{deskBin}} agents` first: a
    child already reviewing this PR gets re-prompted, not duplicated. The same
    `child` command re-attaches the branch if it already exists.
 
@@ -77,7 +75,7 @@ Do not put secrets in these files.
    explicit or the child will do what it was told first.
 6. Stay up. Watch children. Read each PR's `ci` conclusion when it lands. A
    child reports in the child prompt's shape:
-   `herdr agent prompt {{agentName}} "STATUS hd-pr-<n>: <state> PR #<n> <url> — <one line>"`.
+   `{{deskBin}} tell {{agentName}} "STATUS hd-pr-<n>: <state> PR #<n> <url> — <one line>"`.
    The child prompt's states are `opened|ci-red|merged|blocked` and a review child
    reaches neither `opened` (it opened nothing) nor `merged` (it must not
    merge). Use `blocked` for anything it could not finish; for the normal case
@@ -120,8 +118,8 @@ A red check is a finding for the report, not a reason to merge.
 Close what is finished, then write the report. Both are in the manager
 prompt above; this is the shape:
 
-- `herdr worktree remove --workspace <id>` reclaims the checkout **and** the
-  Space. Plain `git worktree remove <path>` leaves a Space behind. Then
+- `{{deskBin}} close hd-pr-<n>` closes the child's terminal, then
+  `git worktree remove <path>` reclaims the checkout. Then
   `git branch -d review-pr-<n>` for a branch whose work is done.
 - **Close a child's worktree only after its PR is merged.** An unmerged PR is
   still in review, so its worktree stays. Never `-D` on unmerged work.

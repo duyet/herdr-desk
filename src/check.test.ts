@@ -17,7 +17,7 @@ import { validateDeskJson } from './schema'
 /** A machine where every probe passes, so each test breaks exactly one. */
 function deps(over: Partial<CheckDeps> = {}): CheckDeps {
   return {
-    herdr: () => ({ ok: true }),
+    rex: () => ({ ok: true }),
     daemonPid: () => 42,
     which: (cmd) => `/usr/bin/${cmd}`,
     exec: (argv) => (argv.join(' ') === 'git remote' ? 'origin\n' : ''),
@@ -62,17 +62,17 @@ describe('check table', () => {
     expect(hasProblem(rows)).toBe(false)
   })
 
-  test('herdr missing names the reason and how to install', () => {
+  test('rex missing names the reason and how to install', () => {
     const r = row(
       runChecks(
         '/repo',
-        deps({ herdr: () => ({ ok: false, reason: 'herdr not found' }) }),
+        deps({ rex: () => ({ ok: false, reason: 'rex not reachable' }) }),
         desk(),
       ),
-      'herdr',
+      'rex',
     )
     expect(r.status).toBe('problem')
-    expect(r.detail).toBe('herdr not found')
+    expect(r.detail).toBe('rex not reachable')
   })
 
   test('a stopped daemon is a problem fixed by start', () => {

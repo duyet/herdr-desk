@@ -1,5 +1,6 @@
+import { join } from 'node:path'
 import type { Agent, Host, HostState, Ready, StartAgent } from './host'
-import { agentLabel, agentNameOf, repoRootOf } from './host'
+import { agentLabel, agentNameOf, DESK_SESSION, repoRootOf } from './host'
 
 /** The `rex` CLI. Every call refuses to start a server that is not running. */
 export function rexBin(): string {
@@ -215,5 +216,72 @@ export function rexHost(run: RexRunner = rexRunner()): Host {
     async closeAgent(agent) {
       await run(closeArgv(agent))
     },
+  }
+}
+
+export function lsArgv(): string[] {
+  return [...GLOBAL, 'ls', '--json']
+}
+
+/** The id of the session the daemon runs in, from `rex ls --json`. */
+export function deskSessionId(lsJson: unknown): string | undefined {
+  const hit = list(record(lsJson).sessions).find(
+    (s) => s.label === DESK_SESSION,
+  )
+  return hit ? str(hit.session_id) : undefined
+}
+
+/**
+ * The daemon as one window of the `desk` session: a new window when the
+ * session exists, otherwise the session itself.
+ */
+export function daemonArgv(root: string, sessionId?: string): string[] {
+  const command = ['--', join(root, 'bin', 'desk'), 'daemon']
+  return sessionId
+    ? [
+        ...GLOBAL,
+        'window',
+        'new',
+        'daemon',
+        '-s',
+        sessionId,
+        '-c',
+        root,
+        '--focus=false',
+        ...command,
+      ]
+    : [
+        ...GLOBAL,
+        'new',
+        DESK_SESSION,
+        '--window',
+        'daemon',
+        '-c',
+        root,
+        ...command,
+      ]
+}
+
+/** Open the daemon's window in rex. Throws with rex's own reason. */
+export function startDaemonWindow(root: string, bin = rexBin()): void {
+  const ls = Bun.spawnSync([bin, ...lsArgv()], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  if (ls.exitCode !== 0) {
+    throw new Error(`rex ls failed: ${clip(ls.stderr.toString())}`)
+  }
+  const args = daemonArgv(
+    root,
+    deskSessionId(json(ls.stdout.toString(), lsArgv())),
+  )
+  const started = Bun.spawnSync([bin, ...args], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  if (started.exitCode !== 0) {
+    throw new Error(
+      `rex ${summarizeArgv(args)} failed: ${clip(started.stderr.toString())}`,
+    )
   }
 }

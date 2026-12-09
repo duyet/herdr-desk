@@ -2,7 +2,7 @@
   "name": "herdr-desk",
   "version": "0.1.8",
   "private": true,
-  "description": "Herdr plugin: scheduled managers, one .herdr-desk.json per repo.",
+  "description": "Scheduled repo managers under rex, one .herdr-desk.json per repo.",
   "type": "module",
   "bin": {
     "herdr-desk": "./src/cli.ts"

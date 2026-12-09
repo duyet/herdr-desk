@@ -97,16 +97,15 @@ export function render(d: Dashboard): string {
     )}  ${c.dim('free')}`,
   )
   out.push(
-    // "Open", not "registered": the bar is scaled against `maxAgents`, the same
-    // number the gate reads, so a reader comparing this to `herdr agent list`
-    // is told which of the two counts held the machine.
+    // The bar is scaled against `maxAgents`, the same number the gate reads,
+    // so a held fire and this line always agree.
     `        ${label(String(d.host.agents), 9)}  ${gauge(
       d.host.agents,
       d.budget.maxAgents,
       18,
       d.plain,
       (v) => String(Math.round(v)),
-    )}  ${c.dim(`sessions open · ${d.host.busy} working`)}`,
+    )}  ${c.dim('desk agents running')}`,
   )
 
   out.push('')
@@ -290,7 +289,7 @@ a{color:inherit}
 <h2>host</h2>
 <p>${escapeHtml(fmtLoad(d.host))} · ${d.host.cores} cores</p>
 <p>${escapeHtml(mem)}</p>
-<p>${d.host.agents} sessions open · ${d.host.busy} working</p>
+<p>${d.host.agents} desk agents running</p>
 </section>
 <section>
 <h2>desk</h2>

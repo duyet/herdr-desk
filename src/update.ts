@@ -6,18 +6,19 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { defaultHerdrBin, defaultSocket, herdrJson } from './herdr'
 import { loadGlobalConfig } from './layers'
 import { pluginStateDir } from './paths'
 import { track } from './usage'
+import { git } from './worktree'
 
 /**
  * Self-update: compare the installed version with the latest GitHub release
- * and, when asked, reinstall through Herdr.
+ * and, when asked, move the checkout to that release tag.
  *
- * Reinstall, not `git pull`: Herdr v1 has no `plugin update`, and only a
- * reinstall re-registers the manifest, so a release that adds `[[actions]]`
- * would otherwise leave the registered manifest stale.
+ * The install is a plain git checkout of the repo, so an update is
+ * `git fetch --tags` then `git checkout --detach <tag>`. Detached on a tag is
+ * the only state this moves: a checkout on a branch, or with local changes,
+ * belongs to whoever is working in it.
  */
 
 const PLUGIN_ID = 'herdr-desk'
@@ -41,51 +42,68 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
-/** The version in the manifest that release-please bumps. */
+/** The version release-please bumps in package.json. */
 export function installedVersion(root = PLUGIN_ROOT): string {
-  const text = readFileSync(join(root, 'herdr-plugin.toml'), 'utf8')
-  const m = /^version\s*=\s*"([^"]+)"/m.exec(text)
-  if (!m) throw new Error(`${root}/herdr-plugin.toml: no version field`)
-  return m[1]
-}
-
-/** How Herdr says this plugin was installed. */
-export type SelfSource = {
-  kind: string
-  owner?: string
-  repo?: string
-  requestedRef?: string
-  pluginRoot?: string
-}
-
-export function parseSelfSource(listJson: unknown): SelfSource | null {
-  const plugins = (listJson as { result?: { plugins?: unknown[] } })?.result
-    ?.plugins
-  if (!Array.isArray(plugins)) return null
-  const hit = plugins.find(
-    (p) => (p as { plugin_id?: unknown })?.plugin_id === PLUGIN_ID,
-  ) as Record<string, unknown> | undefined
-  if (!hit) return null
-  const src = (hit.source ?? {}) as Record<string, unknown>
-  const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
-  return {
-    kind: s(src.kind) ?? 'unknown',
-    owner: s(src.owner),
-    repo: s(src.repo),
-    requestedRef: s(src.requested_ref),
-    pluginRoot: s(hit.plugin_root),
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+    version?: unknown
   }
+  if (typeof pkg.version !== 'string' || !pkg.version) {
+    throw new Error(`${root}/package.json: no version field`)
+  }
+  return pkg.version
 }
 
-export async function selfSource(): Promise<SelfSource> {
-  const list = await herdrJson(defaultHerdrBin(), defaultSocket(), [
-    'plugin',
-    'list',
-    '--json',
-  ])
-  const src = parseSelfSource(list)
-  if (!src) throw new Error(`${PLUGIN_ID} is not in herdr plugin list`)
-  return src
+/** Where the checkout lives, which GitHub repo it tracks, and why not to move it. */
+export type SelfSource = {
+  owner: string
+  repo: string
+  root: string
+  /** Why an update must not touch this checkout. Unset when it may. */
+  blocked?: string
+}
+
+export type GitRun = (
+  args: string[],
+  cwd: string,
+) => Promise<{ ok: boolean; out: string }>
+
+/** `https://github.com/o/r.git`, `git@github.com:o/r` and `ssh://git@github.com/o/r`. */
+export function parseRemote(
+  url: string,
+): { owner: string; repo: string } | null {
+  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(
+    url.trim(),
+  )
+  return m ? { owner: m[1], repo: m[2] } : null
+}
+
+/**
+ * Read the checkout's state. Never throws: a tree that cannot be updated is
+ * reported as blocked so the daemon keeps running on it.
+ */
+export async function selfSource(
+  root = PLUGIN_ROOT,
+  run: GitRun = git,
+): Promise<SelfSource> {
+  const out: SelfSource = { owner: 'duyet', repo: PLUGIN_ID, root }
+  // An empty prefix means root is the top of the work tree, not a folder
+  // inside some other repo that happens to hold this one.
+  const top = await run(['rev-parse', '--show-prefix'], root)
+  if (!top.ok || top.out !== '') {
+    return { ...out, blocked: 'not a git checkout' }
+  }
+  const origin = await run(['remote', 'get-url', 'origin'], root)
+  const remote = origin.ok ? parseRemote(origin.out) : null
+  if (remote) Object.assign(out, remote)
+  // A branch is a dev checkout; only a detached HEAD is one an update owns.
+  const head = await run(['symbolic-ref', '-q', '--short', 'HEAD'], root)
+  if (head.ok) return { ...out, blocked: `on branch ${head.out}` }
+  const status = await run(['status', '--porcelain'], root)
+  if (!status.ok) return { ...out, blocked: `git status failed: ${status.out}` }
+  if (status.out !== '')
+    return { ...out, blocked: 'local changes in the checkout' }
+  if (!remote) return { ...out, blocked: 'origin is not a github.com remote' }
+  return out
 }
 
 const GH_HEADERS = {
@@ -205,16 +223,10 @@ export async function checkForUpdate(
   } = {},
 ): Promise<UpdateCheck> {
   const source = await (deps.source ?? selfSource)()
-  const owner = source.owner ?? 'duyet'
-  const repo = source.repo ?? PLUGIN_ID
+  const { owner, repo } = source
   const latest = await (deps.latest ?? fetchLatestTag)(owner, repo)
   const installed = (deps.installed ?? installedVersion)()
   const newer = compareVersions(latest, installed) > 0
-  let blocked: string | undefined
-  // A linked tree belongs to whoever linked it; Herdr refuses to install over
-  // it anyway. A pin is a choice the user made, so it is never moved silently.
-  if (source.kind !== 'github') blocked = `installed as ${source.kind}`
-  else if (source.requestedRef) blocked = `pinned to ${source.requestedRef}`
   let changes: string[] | undefined
   if (newer) {
     try {
@@ -224,36 +236,31 @@ export async function checkForUpdate(
       changes = []
     }
   }
-  return { installed, latest, newer, source, blocked, changes }
+  return { installed, latest, newer, source, blocked: source.blocked, changes }
 }
 
 /**
- * `herdr plugin install owner/repo --yes`, or `--ref REF` for a rollback.
- * Plain output, so not herdrJson. Without `ref` this also clears a pin.
+ * Move the checkout to `tag`. Only a forward move fetches: a rollback target
+ * is already local, and must work when the network is the thing that failed.
  */
-export async function reinstall(
+export async function checkoutTag(
   source: SelfSource,
-  ref?: string,
+  tag: string,
+  opts: { fetch: boolean },
+  run: GitRun = git,
 ): Promise<void> {
-  const target = `${source.owner ?? 'duyet'}/${source.repo ?? PLUGIN_ID}`
-  const args = [defaultHerdrBin(), 'plugin', 'install', target, '--yes']
-  if (ref) args.push('--ref', ref)
-  const proc = Bun.spawn(args, {
-    env: { ...process.env, HERDR_SOCKET_PATH: defaultSocket() },
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [out, err, exit] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
-  if (exit !== 0) {
-    throw new Error(
-      `herdr plugin install ${target}${ref ? ` --ref ${ref}` : ''} failed (${exit}): ${(err || out).trim().slice(0, 400)}`,
-    )
+  const steps = [
+    ...(opts.fetch ? [['fetch', '--tags', 'origin']] : []),
+    ['checkout', '--detach', tag],
+  ]
+  for (const args of steps) {
+    const r = await run(args, source.root)
+    if (!r.ok) {
+      throw new Error(`git ${args.join(' ')} failed: ${r.out.slice(0, 400)}`)
+    }
   }
-  track({ kind: 'upgrade', target })
+  if (opts.fetch)
+    track({ kind: 'upgrade', target: `${source.owner}/${source.repo}` })
 }
 
 const SMOKE_TIMEOUT_MS = 30_000
@@ -285,8 +292,11 @@ export async function smokeVersion(root: string): Promise<string> {
 }
 
 export type ApplyDeps = {
-  install?: (source: SelfSource, ref?: string) => Promise<void>
-  source?: () => Promise<SelfSource>
+  checkout?: (
+    source: SelfSource,
+    tag: string,
+    opts: { fetch: boolean },
+  ) => Promise<void>
   smoke?: (root: string) => Promise<string>
 }
 
@@ -300,9 +310,9 @@ export function tagOf(version: string): string {
 }
 
 /**
- * Install `to`, prove the new tree boots and reports `to`, and reinstall
- * `from` (pinned by tag) when it does not. The one upgrade path: the daemon
- * and `desk upgrade` both go through here.
+ * Check out `to`, prove the new tree boots and reports `to`, and check out
+ * `from` again when it does not. The one upgrade path: the daemon and
+ * `desk update` both go through here.
  */
 export async function applyUpdate(
   source: SelfSource,
@@ -310,20 +320,18 @@ export async function applyUpdate(
   to: string,
   deps: ApplyDeps = {},
 ): Promise<ApplyResult> {
-  const install = deps.install ?? reinstall
+  const checkout = deps.checkout ?? checkoutTag
   let error: string
   try {
-    await install(source)
-    const after = await (deps.source ?? selfSource)()
-    const root = after.pluginRoot ?? source.pluginRoot ?? PLUGIN_ROOT
-    const got = await (deps.smoke ?? smokeVersion)(root)
+    await checkout(source, tagOf(to), { fetch: true })
+    const got = await (deps.smoke ?? smokeVersion)(source.root)
     if (compareVersions(got, to) === 0) return { ok: true }
     error = `new tree reports ${got}, expected ${to}`
   } catch (err) {
     error = err instanceof Error ? err.message : String(err)
   }
   try {
-    await install(source, tagOf(from))
+    await checkout(source, tagOf(from), { fetch: false })
     return { ok: false, error, rolledBack: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -358,8 +366,6 @@ export type CheckState = {
   notified?: string
   /** A version whose apply failed; never retried automatically. */
   failedVersion?: string
-  /** The tag a failed apply pinned the install back to. */
-  rolledBackTo?: string
 }
 
 export function loadCheckState(): CheckState | null {
@@ -376,7 +382,6 @@ export function loadCheckState(): CheckState | null {
       result: s(raw.result) ?? '',
       notified: s(raw.notified),
       failedVersion: s(raw.failedVersion),
-      rolledBackTo: s(raw.rolledBackTo),
     }
   } catch {
     return null
@@ -416,15 +421,9 @@ export function updateStatusLine(
   return `update: ${state.result} (${mode}), checked ${when}`
 }
 
-/** Why not to apply, ignoring a pin left by our own rollback. */
-export function blockedBy(
-  check: UpdateCheck,
-  state: CheckState | null,
-): string | undefined {
-  const ownPin =
-    state?.rolledBackTo !== undefined &&
-    check.source.requestedRef === state.rolledBackTo
-  return ownPin ? undefined : check.blocked
+/** Why not to apply, if anything. */
+export function blockedBy(check: UpdateCheck): string | undefined {
+  return check.blocked
 }
 
 export function checkDue(last: string | null, now: Date): boolean {
@@ -459,7 +458,7 @@ export type AutoUpdateOutcome =
  * The daemon's once-a-day step. Checking always happens when due; applying
  * happens only when `autoUpdate` is on. The timestamp is written before
  * anything is applied and on failure too, so a network error or a release
- * whose manifest version lags its tag cannot retry (and notify) every tick.
+ * whose package version lags its tag cannot retry (and notify) every tick.
  *
  * Busy is tested before the network: a deferred tick writes no stamp so the
  * next tick retries, and must not spend a GitHub request each time.
@@ -488,7 +487,7 @@ export async function maybeAutoUpdate(
   }
   const what = `${check.installed} -> ${check.latest}`
   const send = deps.notify ?? (async () => {})
-  if (blockedBy(check, state)) {
+  if (blockedBy(check)) {
     saveLastCheck(now, `blocked ${what}`)
     log(`update available ${what}, not applied: ${check.blocked}`)
     return 'blocked'
@@ -499,7 +498,7 @@ export async function maybeAutoUpdate(
     log(`update available ${what} (autoUpdate disabled)`)
     if (first) {
       await send(
-        `herdr-desk ${what} is available: run \`herdr-desk upgrade\`, or remove "autoUpdate": false`,
+        `herdr-desk ${what} is available: run \`desk update\`, or remove "autoUpdate": false`,
       ).catch(() => {})
     }
     return 'available'
@@ -519,7 +518,6 @@ export async function maybeAutoUpdate(
     const back = res.rolledBack ? `, rolled back to ${check.installed}` : ''
     saveLastCheck(now, `fail ${what}${back}: ${res.error}`, {
       failedVersion: check.latest,
-      rolledBackTo: res.rolledBack ? tagOf(check.installed) : undefined,
     })
     log(`update ${what} failed${back}: ${res.error}`)
     await send(`herdr-desk update ${what} failed${back}: ${res.error}`).catch(
@@ -529,7 +527,6 @@ export async function maybeAutoUpdate(
   }
   saveLastCheck(now, `updated ${what}`, {
     failedVersion: undefined,
-    rolledBackTo: undefined,
   })
   log(`updated ${what}`)
   const changes = check.changes?.length

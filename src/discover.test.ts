@@ -42,9 +42,7 @@ describe('repo config', () => {
 const HOST_ENV = [
   'HERDR_PLUGIN_STATE_DIR',
   'HERDR_PLUGIN_CONFIG_DIR',
-  'HERDR_BIN_PATH',
-  'HERDR_BIN',
-  'HERDR_SOCKET_PATH',
+  'REX_BIN',
   'HERDR_DESK_TELEGRAM_TOKEN',
   'HERDR_DESK_TELEGRAM_CHAT_ID',
 ] as const
@@ -71,9 +69,7 @@ function useState(): string {
   const dir = tmp('state')
   process.env.HERDR_PLUGIN_STATE_DIR = dir
   process.env.HERDR_PLUGIN_CONFIG_DIR = tmp('config')
-  process.env.HERDR_BIN_PATH = join(dir, 'no-herdr')
-  process.env.HERDR_BIN = join(dir, 'no-herdr')
-  process.env.HERDR_SOCKET_PATH = join(dir, 'herdr.sock')
+  process.env.REX_BIN = join(dir, 'no-rex')
   delete process.env.HERDR_DESK_TELEGRAM_TOKEN
   delete process.env.HERDR_DESK_TELEGRAM_CHAT_ID
   return dir
@@ -304,9 +300,7 @@ describe('the commands a person runs', () => {
         ...process.env,
         HERDR_PLUGIN_STATE_DIR: state,
         HERDR_PLUGIN_CONFIG_DIR: tmp('cfg'),
-        HERDR_BIN_PATH: join(state, 'no-herdr'),
-        HERDR_BIN: join(state, 'no-herdr'),
-        HERDR_SOCKET_PATH: join(state, 'herdr.sock'),
+        REX_BIN: join(state, 'no-rex'),
         HERDR_DESK_TELEGRAM_TOKEN: '',
         HERDR_DESK_TELEGRAM_CHAT_ID: '',
       },

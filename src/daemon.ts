@@ -8,7 +8,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { reclaimOrphanWorkspaces } from './cleanup'
 import { cronSlotsOnDay, cronSlotsToday } from './cron'
 import { dayKey } from './day'
 import {
@@ -19,7 +18,6 @@ import {
 } from './discover'
 import { clearFailures, recordAnnounced, shouldAnnounce } from './failures'
 import { check, type HostHealth, readHealth, type Verdict } from './health'
-import { defaultHerdrBin, herdrReady } from './herdr'
 import type { RunTrigger } from './history'
 import { publish, snapshot } from './hub'
 import { loadNotifyConfig, noticeBody, notify } from './notify'
@@ -27,9 +25,10 @@ import { pluginStateDir } from './paths'
 import { isPaused, loadPaused, type PauseState } from './pause'
 import { clear, type HeldJob, hold, requeue, view } from './queue'
 import { formatDuration } from './report'
+import { startDaemonWindow } from './rex'
 import { runTask } from './run'
 import { maybeTelemetry } from './telemetry'
-import { maybeAutoUpdate, updateLockHeld } from './update'
+import { maybeAutoUpdate, PLUGIN_ROOT, updateLockHeld } from './update'
 import {
   isDue,
   loadWatchState,
@@ -38,7 +37,6 @@ import {
   watchPass,
   taskState as watchTaskState,
 } from './watch'
-import { syncWorkspaceBadges } from './workspaceBadge'
 
 const TICK_MS = 20_000
 /** Keep fire keys whose day is within this many days of today (cronNext horizon). */
@@ -441,7 +439,7 @@ export async function tickOnce(
   // desk killed part way through a long tick reopens the hole by one tick —
   // 20s against a window that is measured in hours.
   writeLastAlive(at)
-  const { desks, failed, workspaces } = await discoverAll()
+  const { desks, failed } = await discoverAll()
   // Before the fire loop, and not inside it: a repo that could not be read has
   // no jobs, so there is nothing to hold back, and reporting it must not be able
   // to stop a desk that is fine from firing.
@@ -575,38 +573,6 @@ export async function tickOnce(
   const watched = await watchStep(desks, at, gate, paused)
   n += watched.fired
   if (watched.problem) needsHub = true
-  // Sidebar badges last, and fail-open: a metadata failure is a log line, not
-  // a missed fire. Cron and watch already ran above, so a Herdr that is down
-  // cannot hold them up — and a throw here must not escape the tick either.
-  // When Herdr is unavailable (no bin/socket) skip silently: sync would just
-  // fail its list call and log the same socket error every 20s tick.
-  try {
-    if (herdrReady().ok) {
-      const badges = await syncWorkspaceBadges(desks, failed, {
-        listWorkspaces: async () => {
-          if (workspaces instanceof Error) throw workspaces
-          return workspaces
-        },
-      })
-      for (const err of badges.errors) log(`badge ${err}`)
-    }
-  } catch (err) {
-    log(`badge ${err instanceof Error ? err.message : String(err)}`)
-  }
-  // Orphan lane workspaces, same rules as the badges: after the fires, never
-  // able to stop one, and silent when there is no Herdr to ask.
-  try {
-    if (herdrReady().ok) {
-      const reclaimed = await reclaimOrphanWorkspaces(
-        desks.map((d) => ({ repo: d.repo, tasks: d.config.tasks })),
-      )
-      for (const r of reclaimed.removed)
-        if (r.kind === 'workspace') log(`reclaimed workspace ${r.label}`)
-      for (const f of reclaimed.failed) log(`reclaim failed: ${f.error}`)
-    }
-  } catch (err) {
-    log(`reclaim ${err instanceof Error ? err.message : String(err)}`)
-  }
   saveFires(fires, at)
   if (n > 0 || needsHub) await publishHub()
   return n
@@ -616,7 +582,7 @@ export async function tickOnce(
  * What the watch step starts a job with.
  *
  * Injected for the same reason `gate` is: a test needs to drive the tick on a
- * machine with no Herdr at all, and faking a Herdr binary to make `runTask`
+ * machine with no rex at all, and faking a rex binary to make `runTask`
  * resolve would be testing the fake rather than the step. Production always
  * passes the real {@link runTask}.
  */
@@ -979,6 +945,13 @@ export function startLine(pid: number, now = new Date()): string {
 
 export async function runDaemon(): Promise<void> {
   mkdirSync(pluginStateDir(), { recursive: true })
+  // `desk start` opens a rex window and returns before this process exists,
+  // so two quick starts can race here. The first one in owns the pid file.
+  const other = daemonPid()
+  if (other && other !== process.pid) {
+    log(`daemon pid=${process.pid} exits: pid ${other} already runs`)
+    return
+  }
   writeFileSync(pidPath(), `${process.pid}\n`)
   log(startLine(process.pid))
   process.on('SIGTERM', () => stopOn('SIGTERM'))
@@ -1000,15 +973,15 @@ export async function runDaemon(): Promise<void> {
  * no desk run is in flight. A failed apply has already rolled back.
  *
  * The daemon cannot run `desk update` itself — that stops the daemon, which
- * would be this process. So after a successful reinstall it drops its pid file,
- * asks Herdr to start the (new) plugin, and exits. A failure only logs and
+ * would be this process. So after a successful checkout it drops its pid file,
+ * starts the new code in a fresh rex window, and exits, which closes its own. A failure only logs and
  * notifies: the next tick must still fire work.
  */
 async function autoUpdateStep(): Promise<void> {
   try {
     const outcome = await maybeAutoUpdate({
       log,
-      // Runs live in Herdr panes and outlast the tick; stuck ones do not count.
+      // Runs live in rex windows and outlast the tick; stuck ones do not count.
       busy: () => snapshot().running > 0,
       notify: async (message) => {
         await notify({ message, label: 'update' }, loadNotifyConfig())
@@ -1016,11 +989,8 @@ async function autoUpdateStep(): Promise<void> {
     })
     if (outcome !== 'updated') return
     if (existsSync(pidPath())) unlinkSync(pidPath())
-    Bun.spawn(
-      [defaultHerdrBin(), 'plugin', 'action', 'invoke', 'herdr-desk.start'],
-      { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', env: process.env },
-    ).unref()
-    log('restarting on the updated plugin')
+    startDaemonWindow(PLUGIN_ROOT)
+    log('restarting on the updated checkout')
     process.exit(0)
   } catch (err) {
     log(`update ${err instanceof Error ? err.message : String(err)}`)
@@ -1053,14 +1023,22 @@ function sourceNewerThanDaemon(): boolean {
   }
 }
 
-export function startDaemon(): {
+/**
+ * Start the daemon in the `desk` rex session, unless one already runs.
+ *
+ * The pid file is the one lock: a live pid is left alone unless the code on
+ * disk is newer, and `runDaemon` refuses to start beside a live pid.
+ */
+export function startDaemon(
+  openWindow: (root: string) => void = startDaemonWindow,
+): {
   already?: boolean
   updating?: boolean
-  pid: number
+  pid?: number
 } {
   // `desk update` holds this while the checkout is being replaced; starting now
   // would run the old code from files that are changing underneath it.
-  if (updateLockHeld()) return { updating: true, pid: 0 }
+  if (updateLockHeld()) return { updating: true }
   const live = daemonPid()
   if (live) {
     if (!sourceNewerThanDaemon()) return { already: true, pid: live }
@@ -1068,20 +1046,8 @@ export function startDaemon(): {
     stopDaemon()
   }
   mkdirSync(pluginStateDir(), { recursive: true })
-  const child = Bun.spawn(
-    [process.execPath, join(import.meta.dir, 'cli.ts'), 'daemon'],
-    {
-      stdout: 'ignore',
-      stderr: 'ignore',
-      stdin: 'ignore',
-      env: process.env,
-    },
-  )
-  // child is detached-ish; we don't unref spawn in bun the same way — write pid after spawn
-  const pid = child.pid
-  writeFileSync(pidPath(), `${pid}\n`)
-  child.unref()
-  return { pid }
+  openWindow(PLUGIN_ROOT)
+  return {}
 }
 
 export function stopDaemon(): boolean {

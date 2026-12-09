@@ -10,12 +10,11 @@ typed.
 ## How you work
 
 - Stay on **`main`** in this checkout. Never implement product work here.
-- One concern per Herdr worktree. Children report to your agent name.
-- You run as a worktree **child** of the already-open project Space.
-  Spawn further children with
-  `{{deskBin}} child {{taskId}} <item> --workspace "{{workspaceId}}" --repo "{{repo}}"`. Never
-  `workspace create` a sibling Space at the same level as that project.
-- Leave the project Space and worktree children **open** for review.
+- One concern per worktree. Children report to your agent name.
+- You run in the repo's already-open rex session. Spawn further children
+  with `{{deskBin}} child {{taskId}} <item> --repo "{{repo}}" --start <name> --prompt <file>`.
+  Never open a second session for the same project.
+- Leave the project session and worktree children **open** for review.
 - Prefer no change over a weak change. Skip is a valid outcome — write
   why and stop.
 - Match the codebase. Do not invent a second style, a second abstraction,

@@ -1,17 +1,16 @@
 import { existsSync, rmSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
-import { herdrCall, isAgentLive, type ListedAgent } from './herdr'
+import { type WorktreeEntry, worktreePath } from './worktree'
 
 /**
  * A manager worktree is stable per task, so a crashed run that leaves the
- * checkout behind blocks every later tick: `worktree open` cannot attach and
- * `worktree create` fails with "already exists". Recognise that exact failure
+ * checkout behind blocks every later tick: `git worktree add` fails because
+ * the directory or the branch is already taken. Recognise that exact failure
  * instead of retrying forever.
  */
 export function isStaleCheckoutError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err)
-  return /already exists|worktree_create_failed|linked_worktree_source|agent_name_taken/i.test(
+  return /already exists|already checked out|already used by worktree/i.test(
     msg,
   )
 }
@@ -24,59 +23,29 @@ export function taskSlug(taskId: string): string {
 export type StaleCheckout = {
   path: string
   branch: string
-  workspaceId?: string
 }
 
 /**
- * Find the stale checkout for a task in `herdr worktree list --cwd <repo>`.
- * Matches the stable branch (`desk/local-foo`) or the checkout directory name
- * (`desk-local-foo`, what Herdr uses when the branch is detached). When git no
- * longer lists it but the directory is still on disk, fall back to Herdr's
- * default worktree root so a leftover dir can be cleared too.
+ * Find the stale checkout for a task in `git worktree list`: the stable branch
+ * (`desk/local-foo`) or the checkout directory (`desk-local-foo`, when the
+ * branch is detached). When git no longer lists it but the directory is still
+ * on disk, return that directory so a leftover can be cleared too.
  */
 export function staleCheckoutForTask(
-  listJson: unknown,
+  worktrees: WorktreeEntry[],
+  repo: string,
   taskId: string,
-  worktreeRoot = join(homedir(), '.herdr', 'worktrees'),
+  root?: string,
 ): StaleCheckout | undefined {
-  const slug = taskSlug(taskId)
-  const branch = `desk/${slug}`
-  const dir = `desk-${slug}`
-  const root = listJson as {
-    result?: {
-      worktrees?: Array<{
-        branch?: string
-        path?: string
-        open_workspace_id?: string | null
-      }>
-      source?: { repo_name?: string }
-    }
-  }
-  const rows = root.result?.worktrees ?? []
-  for (const w of rows) {
-    if (!w.path) continue
+  const branch = `desk/${taskSlug(taskId)}`
+  const dir = `desk-${taskSlug(taskId)}`
+  for (const w of worktrees) {
+    if (w.main) continue
     if (w.branch !== branch && basename(resolve(w.path)) !== dir) continue
-    return {
-      path: resolve(w.path),
-      branch,
-      workspaceId: w.open_workspace_id ?? undefined,
-    }
+    return { path: resolve(w.path), branch }
   }
-  const repoName = root.result?.source?.repo_name
-  if (!repoName) return undefined
-  const fallback = join(worktreeRoot, repoName, dir)
+  const fallback = worktreePath(repo, branch, root)
   return existsSync(fallback) ? { path: fallback, branch } : undefined
-}
-
-/** A live agent inside the stale checkout means it is not stale: leave it alone. */
-export function hasLiveAgentIn(agents: ListedAgent[], path: string): boolean {
-  const target = resolve(path)
-  return agents.some((a) => {
-    if (!a.cwd) return false
-    const cwd = resolve(a.cwd)
-    const inside = cwd === target || cwd.startsWith(`${target}/`)
-    return inside && isAgentLive(a, () => true)
-  })
 }
 
 async function run(
@@ -102,7 +71,7 @@ function dateStamp(): string {
 }
 
 /**
- * Back up unmerged commits, close the workspace/pane, remove the checkout and
+ * Back up unmerged commits, remove the checkout and
  * its branch, then let the caller retry `worktree create`. Nothing is removed
  * until the backup push succeeds; a dirty tree is stashed into the shared repo
  * so the work is still reachable. Best-effort cleanup steps are allowed to fail
@@ -112,7 +81,6 @@ export async function refreshStaleManagerWorktree(
   repo: string,
   hit: StaleCheckout,
   baseRef: string,
-  herdr: (args: string[]) => Promise<unknown> = herdrCall,
 ): Promise<string[]> {
   const notes: string[] = []
   if (!existsSync(hit.path)) return notes
@@ -160,14 +128,6 @@ export async function refreshStaleManagerWorktree(
     notes.push(stash.ok ? 'stashed uncommitted work' : 'stash failed')
   }
 
-  if (hit.workspaceId) {
-    try {
-      await herdr(['workspace', 'close', hit.workspaceId])
-      notes.push(`closed workspace ${hit.workspaceId}`)
-    } catch {
-      notes.push(`workspace ${hit.workspaceId} close failed`)
-    }
-  }
   await run('git', ['worktree', 'unlock', hit.path], repo)
   const removed = await run(
     'git',

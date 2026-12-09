@@ -50,7 +50,7 @@ describe('projectWorkspaceForRepo', () => {
 
 test('repoRootOf climbs to the nearest .git, or keeps a plain dir', () => {
   const gits = new Set(['/p/app/.git'])
-  const exists = (p: string) => gits.has(p)
+  const exists = (p: unknown) => gits.has(String(p))
   expect(repoRootOf('/p/app/src/x', exists)).toBe('/p/app')
   expect(repoRootOf('/home/u', exists)).toBe('/home/u')
 })

@@ -152,12 +152,12 @@ describe('validateDeskJson', () => {
 })
 
 describe('agent field', () => {
-  test('accepts a bare rung and a ladder that reaches a Herdr kind', () => {
+  test('accepts a bare rung and a ladder that reaches a kind the desk starts', () => {
     for (const agent of [
       'claude',
       { ladder: ['opencode2', 'opencode', 'claude'] },
       { ladder: ['./scripts/desk-agent.sh --fast', 'codex'] },
-      { default: 'pi' },
+      { default: 'opencode' },
       { permission: 'yolo' },
       { ladder: 'codex', permission: 'yolo', timeoutMs: 60_000 },
     ]) {
@@ -172,13 +172,15 @@ describe('agent field', () => {
     }
   })
 
-  test('rejects an agent with no rung Herdr can start', () => {
-    // run.ts launches via `herdr agent start --kind`, so a command-only ladder
-    // would fail every fire; `validate` must say so up front.
+  test('rejects an agent with no rung the desk can start', () => {
+    // run.ts launches a known agent CLI, so a command-only ladder, or one
+    // naming a CLI the desk has no launch line for, would fail every fire;
+    // `validate` must say so up front.
     for (const agent of [
       'opencode2',
       'anyr claude --yolo',
       { ladder: ['opencode2'] },
+      'grok',
     ]) {
       expect(
         validateDeskJson({ name: 'demo', agent }).length,
@@ -190,7 +192,7 @@ describe('agent field', () => {
   test('a 0.1.x kind config still validates cleanly', () => {
     // Back-compat: kind must not become an error, or every existing repo fails
     // `validate` on upgrade.
-    expect(validateDeskJson({ name: 'demo', kind: 'grok' })).toEqual([])
+    expect(validateDeskJson({ name: 'demo', kind: 'codex' })).toEqual([])
     expect(
       validateDeskJson({ name: 'demo', tasks: [{ id: 't', kind: 'claude' }] }),
     ).toEqual([])

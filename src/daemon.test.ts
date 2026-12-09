@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -24,13 +25,11 @@ import { pauseKey, savePaused } from './pause'
 import { hold, MAX_HELD_MS, queued } from './queue'
 
 // Everything the tick reads off the host, so a run cannot pick up the machine's
-// real Herdr, real desk configs, or a real Telegram token.
+// real rex, real desk configs, or a real Telegram token.
 const HOST_ENV = [
   'HERDR_PLUGIN_STATE_DIR',
   'HERDR_PLUGIN_CONFIG_DIR',
-  'HERDR_BIN_PATH',
-  'HERDR_BIN',
-  'HERDR_SOCKET_PATH',
+  'REX_BIN',
   'HERDR_DESK_TELEGRAM_TOKEN',
   'HERDR_DESK_TELEGRAM_CHAT_ID',
 ] as const
@@ -65,14 +64,15 @@ function stateDir(): string {
 const roomy = () => ({ ok: true, breaches: [], pressure: 0 })
 
 /**
- * A one-task desk on a temp repo, and a Herdr that is not running.
+ * A one-task desk on a temp repo, and a rex that cannot start a manager.
  *
- * `herdrUp` chooses which way the run goes without stubbing `runTask`: a
- * missing socket is a precondition skip, so the run resolves, while a missing
- * binary throws. Both are the real path, and neither reaches the network.
+ * `resolves` chooses which way the run goes without stubbing `runTask`: no
+ * rex at all is a precondition skip, so the run resolves, while a rex that
+ * answers `whoami` but fails to list its sessions throws. Both are the real
+ * path, and neither reaches the network.
  */
 function desk(
-  herdrUp: boolean,
+  resolves: boolean,
   taskId = 'local:triage',
   schedule = '* * * * *',
 ) {
@@ -85,25 +85,27 @@ function desk(
       tasks: [{ id: taskId, schedule }],
     })}\n`,
   )
-  // `discoverDesks` finds a remembered repo, since Herdr is not here to list
-  // the open workspaces.
+  // `discoverDesks` finds a remembered repo, since rex is not here to list
+  // the open sessions.
   writeFileSync(
     join(state, 'known-repos.json'),
     `${JSON.stringify({ repos: [repo] })}\n`,
   )
-  // The binary has to exist for a missing socket to be the reported problem.
-  process.env.HERDR_BIN_PATH = herdrUp
-    ? process.execPath
-    : join(state, 'no-herdr')
-  process.env.HERDR_SOCKET_PATH = join(state, 'herdr.sock')
+  if (resolves) process.env.REX_BIN = join(state, 'no-rex')
+  else {
+    const rex = join(state, 'rex')
+    writeFileSync(
+      rex,
+      '#!/bin/sh\ncase "$2" in whoami) echo "{}" ;; *) echo down >&2; exit 1 ;; esac\n',
+    )
+    chmodSync(rex, 0o755)
+    process.env.REX_BIN = rex
+  }
   // The global desk config and the notify token both live here, and a dev box
   // has a real Telegram token in the default location.
   process.env.HERDR_PLUGIN_CONFIG_DIR = tempDir('herdr-desk-config-')
   delete process.env.HERDR_DESK_TELEGRAM_TOKEN
   delete process.env.HERDR_DESK_TELEGRAM_CHAT_ID
-  // `readHealth` asks Herdr how many sessions are alive, and this is not the
-  // moment to learn what the developer's desk is doing.
-  process.env.HERDR_BIN = join(state, 'no-herdr')
   return repo
 }
 
@@ -572,25 +574,5 @@ describe('a tick that finds the desk was gone', () => {
     expect(missedLines()).toEqual([
       expect.stringContaining('18 missed slots, oldest 00:00'),
     ])
-  })
-})
-
-describe('badge sync when Herdr is unavailable', () => {
-  test('skips silently every tick, still fires (fail-open, no log spam)', async () => {
-    // Herdr down means no bin and no socket here, so herdrReady() is false and
-    // the tick skips badge sync without logging. Before the gate, every 20s
-    // tick logged the same socket error.
-    desk(false)
-    const AT = new Date(2026, 8, 30, 9, 15)
-
-    await tickOnce(AT, roomy)
-    await tickOnce(new Date(2026, 8, 30, 9, 15, 20), roomy)
-
-    const logPath = join(
-      process.env.HERDR_PLUGIN_STATE_DIR as string,
-      'daemon.log',
-    )
-    const log = existsSync(logPath) ? readFileSync(logPath, 'utf8') : ''
-    expect(log.split('\n').filter((l) => l.includes('badge'))).toEqual([])
   })
 })

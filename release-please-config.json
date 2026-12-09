@@ -7,8 +7,7 @@
   "packages": {
     ".": {
       "package-name": "herdr-desk",
-      "changelog-path": "CHANGELOG.md",
-      "extra-files": ["herdr-plugin.toml"]
+      "changelog-path": "CHANGELOG.md"
     }
   },
   "changelog-sections": [
