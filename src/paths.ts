@@ -24,13 +24,18 @@ export function findConfigPath(repo: string): string | null {
   return null
 }
 
+/**
+ * Machine config: `config.json` and `notify.json`. The default is where the
+ * herdr build kept them, so moving to rex keeps the same files.
+ */
 export function pluginConfigDir(): string {
   return (
     process.env.HERDR_PLUGIN_CONFIG_DIR ??
-    join(homedir(), '.config', 'herdr', 'plugins', 'herdr-desk')
+    join(homedir(), '.config', 'herdr', 'plugins', 'config', 'herdr-desk')
   )
 }
 
+/** Fire ledger, run history, pid file and logs, shared with the herdr build. */
 export function pluginStateDir(): string {
   return (
     process.env.HERDR_PLUGIN_STATE_DIR ??

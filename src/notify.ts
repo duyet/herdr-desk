@@ -69,7 +69,7 @@ export type Notice = {
  */
 export const MAX_BODY = 700
 
-/** Host-level config path: `~/.config/herdr/plugins/herdr-desk/notify.json`. */
+/** Host-level config path: `~/.config/herdr/plugins/config/herdr-desk/notify.json`. */
 export function notifyConfigPath(): string {
   return join(pluginConfigDir(), NOTIFY_CONFIG_FILE)
 }
