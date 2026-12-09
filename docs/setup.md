@@ -1,53 +1,36 @@
 # Setup
 
-Give a machine Herdr plus this plugin, and it keeps its own projects alive
-while nobody is watching.
+Give a machine rex plus herdr-desk, and it keeps its own projects alive
+while nobody is watching. [rex.md](rex.md) covers how herdr-desk runs under rex.
 
 ## 1. Prerequisites
 
-- [Herdr](https://herdr.dev) 0.9+
+- `rex`
 - `bun`
+- `git`
 - `gh` (GitHub CLI), authenticated
 - at least one coding agent on `PATH` — `claude`, `codex`, `grok`, `opencode`, …
 
-Check the agent integrations you want lifecycle reporting for:
+## 2. Install
+
+Install and cutover steps are in [rex.md](rex.md). In short:
 
 ```sh
-herdr integration status
-herdr integration install claude
+git clone https://github.com/duyet/herdr-desk ~/.local/share/herdr-desk
+cd ~/.local/share/herdr-desk
+git checkout <latest vX.Y.Z tag>
+bun install
+bin/desk rex-install
+rex config reload
 ```
 
-Not required. Without an integration Herdr still falls back to screen
-detection; you just lose session restore.
-
-## 2. Install the plugin
-
-```sh
-herdr plugin install duyet/herdr-desk
-herdr plugin action invoke herdr-desk.start
-herdr plugin action invoke herdr-desk.status
-```
-
-The daemon also starts on Herdr startup and on `workspace.focused`. If it comes
-up after a day's slot has passed, it still fires that slot once that day.
-
-Local checkout instead:
-
-```sh
-herdr plugin link /path/to/herdr-desk
-```
-
-A linked plugin never auto-upgrades. That is deliberate — you own that tree.
-
-The manifest requires Herdr 0.8.0 or newer. The `card` popup uses
-`placement = "popup"`, which 0.7.x does not have, and declaring the newer floor
-means a 0.7.x host refuses to link the plugin with a reason instead of failing
-later on a manifest field it cannot parse.
+Then run the rex action `desk_start` (or `bin/desk start`) and check with
+`bin/desk status`.
 
 ## 3. Pick the agent, once per machine
 
-`herdr plugin config-dir herdr-desk` prints the config directory. Create
-`config.json` there:
+The config directory is `~/.config/herdr/plugins/config/herdr-desk` (override
+`HERDR_PLUGIN_CONFIG_DIR`). Create `config.json` there:
 
 ```json
 {
@@ -61,7 +44,7 @@ later on a manifest field it cannot parse.
 
 The ladder is tried **in order**. If the first rung cannot start — not logged
 in, out of credit, rate limited — the desk moves to the next. A rung is either a
-bare Herdr kind or a command, so a wrapper works too:
+bare agent kind or a command, so a wrapper works too:
 
 ```json
 { "agent": { "ladder": ["anyr claude --yolo", "claude"] } }
@@ -106,22 +89,23 @@ line:
 `"group": true` is required. Without it a config in a parent directory is
 ignored, so a stray file cannot silently start steering your repos.
 
-Member repos do not have to be open in Herdr — `repos: ["*/"]` finds them. Runs
-still need the repo open as a workspace, because the manager runs inside Herdr.
+Member repos do not have to be open in rex — `repos: ["*/"]` finds them. Runs
+still need a rex session with the repo open, because the manager runs as a rex
+terminal.
 
-## 5. Open the repos in Herdr
+## 5. Open the repos in rex
 
-A run needs an open Space for the repo. It will not create a sibling Space.
+A repo's jobs run only while a rex session has that repo open.
 
 ```sh
-herdr workspace create --cwd ~/project/myrepo
+rex new myrepo -c ~/project/myrepo
 ```
 
 ## 6. Confirm
 
 ```sh
-herdr plugin action invoke herdr-desk.list      # repos and jobs found
-bun src/cli.ts here                             # this workspace's desk card
+bin/desk scan                                   # repos and jobs found
+bun src/cli.ts here                             # this repo's desk card
 bun src/cli.ts config explain --repo ~/project/myrepo   # what won, and why
 bun src/cli.ts status                            # next and last fire per job
 ```
@@ -158,65 +142,21 @@ Then read the run folder for what actually happened:
 bun src/cli.ts last          # today's changes.md from every repo
 ```
 
-## The workspace desk card
+## The desk card
 
 `desk here` prints one repo's scheduled work on a single screen: which
 `.herdr-desk.json` it resolved, every job with its agent, cron and next fire,
 whether the daemon is up, and the dashboard URL.
 
 ```sh
-bun src/cli.ts here                    # the workspace in focus
+bun src/cli.ts here                    # the current directory
 bun src/cli.ts here --repo ~/work/x    # any directory
 ```
 
-The same card is available as a Herdr action and as a popup:
+The card reads the repo from `--repo`, or the current directory.
 
-```sh
-herdr plugin action invoke herdr-desk.here
-herdr plugin pane open --plugin herdr-desk --entrypoint card
-```
-
-### It is not a right-click menu
-
-Herdr cannot put plugin items in the sidebar context menu, and this is not a
-manifest gap waiting to be filled:
-
-- `src/client/shell/context_menu.rs` in Herdr 0.9.3 builds the menu as a `match`
-  over the target kind (workspace / tab / pane) returning hardcoded
-  `ClientContextMenuAction` variants. There is no plugin branch.
-- `PluginActionContext` — the enum behind `contexts = ["workspace"]` — is
-  deserialized by the manifest loader, stored in `PluginActionInfo`, and has no
-  consumer anywhere in Herdr's `src/`. Declaring it is honest intent that Herdr
-  parses and never acts on.
-- The plugin manifest accepts only `build`, `startup`, `actions`, `events`,
-  `panes` and `link_handlers`. There is no menu or grouping key to add, and
-  plugins.mdx states outright that native non-terminal plugin UI is not part of
-  plugin v1.
-
-So the manifest still declares `contexts = ["workspace"]` on the `here` action,
-because it is the correct declaration and costs nothing. Do not expect it in a
-right-click menu.
-
-### Which workspace it uses
-
-Herdr tells an action which workspace it was invoked for. That arrives in
-`HERDR_PLUGIN_CONTEXT_JSON`, with `HERDR_WORKSPACE_ID` as the fallback when the
-JSON is missing or unparseable.
-
-There is no *clicked* workspace to read — no plugin hook receives one. What
-arrives is the workspace Herdr invoked the command for, which for a keybinding is
-the one in focus. The card prints `repo from` so you can see which directory it
-chose and why:
-
-| `repo from` | Meaning |
-|---|---|
-| `checkout` | the workspace's own checkout, which a linked worktree has |
-| `repo-root` | the main checkout, when the worktree checkout is gone |
-| `cwd` | `workspace_cwd` from the context |
-| `cwd-fallback` | the command's cwd — no usable workspace context |
-
-A linked worktree resolves to its own checkout first, so the config shown is the
-one in the worktree you are looking at, not the main repo's.
+Managers start as rex terminals labelled `desk:<agentName>`, in their own
+worktree under `~/.herdr/worktrees/<repo>/desk-<task-slug>`.
 
 ### What the dashboard line does and does not claim
 
@@ -228,20 +168,12 @@ The card prints the canonical URL and probes the port with a TCP connect. It
 says `listening` when something accepted a connection, `nothing listening` plus
 the command to start it when nothing did, and `not checked` when the probe was
 skipped. A TCP connect proves a listener and nothing more, so the card never
-claims more than that. There is no per-repo URL to give even when it is up.
+claims more than that.
 
 ### Reading it safely
 
 The card only reads. It starts nothing, fires no job, and writes no state, so it
 is safe to bind to a key.
-
-It reads a fixed list of fields out of Herdr's context JSON by name, and
-deliberately drops two that are present there: `selected_text` and `clicked_url`.
-`selected_text` is whatever you had selected in the pane, and printing it would
-put terminal content into a plugin log, a screenshot, or a bug report. Any field
-a future Herdr adds is dropped rather than carried through by accident. There is
-no shell involvement: the manifest's `command` is an argv array, which Herdr does
-not run through a shell.
 
 ## What the defaults are
 
@@ -287,46 +219,42 @@ Point `$schema` at it in each config file.
 
 ## Upgrading
 
-There is no `herdr plugin update` in Herdr v1. Upgrading means reinstalling,
-which `desk update` does for you (stop daemon, `herdr plugin install
-duyet/herdr-desk --yes`, start):
+herdr-desk is a git clone on a release tag. `bin/desk update` fetches tags,
+checks out the newer tag, rolls back to the previous tag if that fails, and
+restarts the daemon:
 
 ```sh
-herdr plugin action invoke herdr-desk.update-check   # read-only
-herdr plugin action invoke herdr-desk.update
+bin/desk update --check   # read-only
+bin/desk update
 ```
 
-`herdr plugin install` without `--ref` installs the tip of the default branch,
-not the release tag. That is always at or ahead of the latest release, and the
-version string only moves when a release PR merges, so after an update the
-installed version equals the latest tag and there is no upgrade loop. The
-update does not pass `--ref`, because Herdr would record it as a pin and later
-checks would then refuse to move it.
+It refuses unless the checkout is a clean detached tag checkout whose origin is
+GitHub.
 
 While `desk update` runs it holds an `updating` lock in the state dir;
-`desk start` and the `workspace.focused` hook skip starting the daemon while
+`desk start` skips starting the daemon while
 that lock is under 10 minutes old.
 
-Config and state live outside the plugin checkout, so a reinstall never loses
+Config and state live outside the checkout, so an update never loses
 `config.json`, `runs.jsonl`, or `fires.json`.
 
 The daemon checks the latest GitHub release at most once a day (the stamp is
 `update-check.json` in the state dir) and applies it unless `autoUpdate` in the
 machine `config.json` is `false`. It is on by default; when off, the daemon
-notifies once per new version and `herdr-desk upgrade` applies it. When on, the daemon
+notifies once per new version and `bin/desk update` applies it. When on, the daemon
 waits until no desk run is in flight, verifies the new tree boots and reports
-the new version, and reinstalls the old tag if it does not; a failed version is
+the new version, and rolls back to the old tag if it does not; a failed version is
 not retried automatically. It notifies on upgrade and on failure, and `status`
-prints the last check. A linked plugin or a pinned `--ref` is never upgraded. `docs/design.md` has the details.
+prints the last check. A checkout that is not a clean detached tag checkout is never updated. `docs/design.md` has the details.
 
 ## Troubleshooting
 
 **Nothing fires.** `status` shows the next and last fire. If next is `-`, the
 cron never matches. If last is `never`, the daemon is not running — check
-`herdr plugin action invoke herdr-desk.status`.
+`bin/desk status`.
 
-**"no open Herdr session".** The repo is not an open workspace. The desk
-deliberately refuses to create a sibling Space.
+**"no open rex session".** No rex session has the repo open. Open one with
+`rex new <name> -c <repo>`. The desk deliberately does not open one for you.
 
 **Wrong agent.** `bun src/cli.ts config explain --repo DIR --tasks` prints the
 resolved ladder and permission per job.

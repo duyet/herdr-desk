@@ -1,6 +1,6 @@
 # Paste to a coding agent: set up desk notices on this machine
 
-Point this machine's herdr desks at the shared Telegram channel, and confirm
+Point this machine's desks at the shared Telegram channel, and confirm
 delivery. The same setup runs on every box, so the channel can tell which
 machine and which repo each notice came from.
 
@@ -18,7 +18,7 @@ Two acceptable homes for it:
 
 | Where | When |
 |---|---|
-| `notify.json` in the plugin config dir (`chmod 600`) | normal case, a long-lived daemon |
+| `notify.json` in the desk config dir (`chmod 600`) | normal case, a long-lived daemon |
 | `HERDR_DESK_TELEGRAM_TOKEN` | CI, or a throwaway shell |
 
 Prefer the file. It survives reboots and is not inherited by unrelated
@@ -33,12 +33,13 @@ user; the honest, fast path is to tell them and have them rotate it with
 ## 1. Prerequisites
 
 ```sh
-herdr --version        # 0.9+
-herdr plugin list      # is herdr-desk installed?
+command -v rex
+bin/desk version       # run from the herdr-desk checkout
 ```
 
-If it is not installed, install or link it first (`docs/setup.md` covers this),
-then come back. Do not configure notices for a plugin that is not there.
+If herdr-desk is not installed, install it first (`prompts/install-agent.md` and
+`docs/rex.md` cover this), then come back. Do not configure notices for a desk
+that is not there.
 
 ## 2. Get the chat id right
 
@@ -70,7 +71,7 @@ bun src/cli.ts notify "probe" --repo "$PWD" --label desk:github-issues
 ## 3. Write the host config
 
 ```sh
-CFG="$(herdr plugin config-dir herdr-desk)"
+CFG="${HERDR_PLUGIN_CONFIG_DIR:-$HOME/.config/herdr/plugins/config/herdr-desk}"
 mkdir -p "$CFG"
 ```
 

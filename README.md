@@ -2,8 +2,7 @@
 
 Give your agent a persistent computer.
 
-Clone your repos into one machine. Install [Herdr](https://herdr.dev)
-and this plugin. Then get out of the way: every repo keeps a manager
+Clone your repos into one machine. Install rex and herdr-desk. Then get out of the way: every repo keeps a manager
 session that wakes on a cron, triages its own backlog, and works it —
 tomorrow, next week, and every week after, with nobody watching.
 
@@ -19,14 +18,14 @@ tomorrow, next week, and every week after, with nobody watching.
 Three steps, once:
 
 1. **Clone** the repos you care about into one directory.
-2. **Install** the plugin — see [Install](#install) below.
-3. **Open** each repo as a Herdr workspace, once. The desk finds the
+2. **Install** herdr-desk — see [Install](#install) below.
+3. **Open** each repo in a rex session, once (`rex new <name> -c <repo>`). The desk finds the
    config, remembers the path, and takes over from there.
 
-Each job's `schedule` cron starts a manager agent **inside Herdr**, in a
-worktree child of the Space that repo is already open in, fanning real
+Each job's `schedule` cron starts a manager agent as a **rex terminal**, in its
+own worktree, fanning real
 work into further isolated worktrees. It is a manager, not a crontab: a
-crontab cannot see whether your terminal is up, cannot find the Space a
+crontab cannot see whether your terminal is up, cannot find the rex session a
 repo is open in, and cannot hand work to an agent that already has
 context.
 
@@ -38,50 +37,55 @@ What it does without you:
 - writes `changes.md` every run, and toasts you the delta
 - reports to Telegram, so the machine is legible from your phone
 
-Prompts are markdown in this plugin (`prompts/`). Repos stay config
+Prompts are markdown in this repo (`prompts/`). Repos stay config
 only.
 
+**→ [docs/rex.md](docs/rex.md) is how herdr-desk runs under rex.**
 **→ [docs/setup.md](docs/setup.md) is the install guide.**
 **→ [docs/design.md](docs/design.md) is the 0.2 design.**
 
 ## Install
 
-Needs [Herdr](https://herdr.dev), [bun](https://bun.sh), and `gh`.
+Needs rex, [bun](https://bun.sh), `git`, and `gh`.
+See [docs/rex.md](docs/rex.md).
 
 ```sh
-herdr plugin install duyet/herdr-desk
-herdr plugin action invoke herdr-desk.start
+git clone https://github.com/duyet/herdr-desk ~/.local/share/herdr-desk
+cd ~/.local/share/herdr-desk
+git checkout <latest vX.Y.Z tag>
+bun install
+bin/desk rex-install
+rex config reload
 ```
 
-Local checkout:
+`rex-install` adds a marked block to `~/.config/rex/init.lua` (or `$REX_CONFIG`)
+that loads `rex/desk.lua`, then runs `rex config check`.
 
-```sh
-herdr plugin link /path/to/herdr-desk
-herdr plugin action invoke herdr-desk.start
-```
+Start the daemon with the rex action `desk_start` (or `bin/desk start`).
+It runs `bin/desk daemon` in a rex session named `desk`, one window. A second
+start does nothing, because of the pid file. The other actions are
+`desk_stop`, `desk_status`, `desk_hub`, and `desk_agenda`.
 
-The daemon also starts on Herdr startup and on `workspace.focused`.
-If it comes up after a daily slot, it still fires that slot once the same
-day. `start` / `on-focus` restart the process when plugin source is newer
-than the live daemon (stale code after a plugin pull).
+A repo's jobs run only while a rex session has that repo open:
+`rex new <name> -c <repo>`. Managers start as rex terminals labelled
+`desk:<agentName>`, in their own worktree under
+`~/.herdr/worktrees/<repo>/desk-<task-slug>`.
+
+If the daemon comes up after a daily slot, it still fires that slot once the
+same day.
 
 ## Update
 
-There is no `herdr plugin update`. These reinstall the plugin and restart
-the daemon. `config.json`, `notify.json`, and run history stay where they are.
-
-Latest GitHub release (what the daily auto-update does). Run the desk
-binary. `herdr plugin action invoke` answers with Herdr's JSON envelope
-and hides this text inside a log.
+Updating checks out a newer release tag. `config.json`, `notify.json`, and run
+history stay where they are.
 
 ```sh
-desk=$(echo "$HOME"/.config/herdr/plugins/github/herdr-desk-*/bin/desk)
-"$desk" update --check
-"$desk" update
+bin/desk update --check   # read-only
+bin/desk update
 ```
 
-`update --check` only prints. Both print a short changelog of what is
-newer than the installed version (eight lines, then a count):
+`update --check` only prints. Both print a short changelog of what is newer than
+the installed version (eight lines, then a count):
 
 ```text
 update available 0.1.6 -> v0.1.7
@@ -90,22 +94,14 @@ update available 0.1.6 -> v0.1.7
   +12 more
 ```
 
-`upgrade` (alias `update`) stops the daemon, installs `duyet/herdr-desk`,
-checks that the new tree boots and reports the new version, and starts it
-again. If the check fails it reinstalls the old tag. It moves only when a
-release tag is newer than the installed version, and refuses while a desk
-run is in flight. A linked checkout or a `--ref` pin refuses.
+`update` runs `git fetch --tags origin`, then `git checkout --detach <tag>`. If
+that fails it rolls back to the previous tag. Then it restarts the daemon. It
+refuses unless the checkout is a clean, detached tag checkout whose origin is
+GitHub, and while a desk run is in flight.
 
 The daemon checks once a day. By default it applies the new
 release itself, between runs. `"autoUpdate": false` in the machine `config.json`
 turns that off: it then only notifies, once per new version. `status` prints the last check.
-
-Tip of `main`, before that tag exists:
-
-```sh
-herdr plugin install duyet/herdr-desk --yes
-herdr plugin action invoke herdr-desk.start
-```
 
 ## Paste to a coding agent
 
@@ -115,11 +111,13 @@ local date** (`date +%F`) for any run folder — never hardcode a date.
 **This machine (once):**
 
 ```
-Install the Herdr plugin duyet/herdr-desk.
-Need Herdr + bun + gh. Prefer: herdr plugin install duyet/herdr-desk
-If this checkout is already herdr-desk: herdr plugin link .
-Then: herdr plugin action invoke herdr-desk.start
-Then: herdr plugin action invoke herdr-desk.status
+Install herdr-desk under rex.
+Need rex + bun + git + gh.
+git clone https://github.com/duyet/herdr-desk ~/.local/share/herdr-desk
+cd there, git checkout the latest vX.Y.Z tag, bun install.
+Then: bin/desk rex-install, then rex config reload.
+Then run the rex action desk_start (or bin/desk start).
+Then: bin/desk status
 Stop. Do not add features.
 ```
 
@@ -128,12 +126,12 @@ Stop. Do not add features.
 ```
 Wire herdr-desk for the current repo. Keep it tiny.
 
-1. herdr plugin install duyet/herdr-desk (or link). Start the plugin.
+1. Install herdr-desk under rex (see above). Start the daemon.
 2. If .herdr-desk.json is missing, write { "$schema": "<schema url>", "name": "<folder>" }.
    Defaults fill the rest. Only add extra for special rules (inline text, not a new file).
 3. Gitignore .herdr-desk/runs/*/
-4. Leave this repo as a Herdr workspace.
-5. herdr plugin action invoke herdr-desk.status
+4. Open this repo in a rex session: rex new <name> -c <repo>
+5. bin/desk status
 ```
 
 Same text lives in [`prompts/install-agent.md`](prompts/install-agent.md).
@@ -168,7 +166,7 @@ cannot start (not logged in, out of credit, rate limited) escalates to the next:
 { "name": "my-repo", "agent": { "ladder": ["opencode2", "opencode", "claude", "codex"] } }
 ```
 
-A rung is a bare Herdr kind (`claude`, `codex`, `grok`, `opencode`) **or a
+A rung is a bare agent kind (`claude`, `codex`, `grok`, `opencode`) **or a
 command**, so wrappers work: `"anyr claude --yolo"`. The default is `grok`,
 which is only a back-compatibility default, not a recommendation.
 
@@ -235,10 +233,10 @@ Also accepted: `herdr-desk.json`. Copy from `examples/<kind>/.herdr-desk.json`:
 | `examples/inline-prompt/` | Custom playbook inline; id `local:…` |
 | `examples/watch-events/` | Event-only task: a repo script prints events, `schedule` is `[]` |
 
-Optional extra roots (repos you never open in Herdr):
+Optional extra roots (repos you never open in rex):
 
 ```json
-// $(herdr plugin config-dir herdr-desk)/config.json
+// ~/.config/herdr/plugins/config/herdr-desk/config.json
 { "repos": ["~/src/other-repo"] }
 ```
 
@@ -304,24 +302,24 @@ watcher.**
 
 ## See the cron and history
 
-Herdr has no built-in crontab UI. This plugin is the schedule. Use:
+rex has no built-in crontab UI. The desk is the schedule. Use:
 
 ```sh
-herdr plugin action invoke herdr-desk.status    # daemon + next/last fire per slot
-herdr plugin action invoke herdr-desk.agenda    # upcoming fires per slot, next 7 days
-herdr plugin action invoke herdr-desk.next      # the next 5 fires, soonest first
-herdr plugin action invoke herdr-desk.history   # recent runs (runs.jsonl)
-herdr plugin action invoke herdr-desk.cleanup-dry-run  # what cleanup would remove; `cleanup` removes exactly that
-herdr plugin action invoke herdr-desk.timeline  # one lane per job, next 7 days
-herdr plugin action invoke herdr-desk.heatmap   # 7x24 cron density (heatmap-actual: from the ledger)
-herdr plugin action invoke herdr-desk.analytics # success rate, skip/failure causes, last 30 days
-herdr plugin action invoke herdr-desk.board     # static HTML board in the state dir
-herdr plugin action invoke herdr-desk.serve     # dashboard on 127.0.0.1:8787, plus Tailscale when this node is online
-herdr plugin action invoke herdr-desk.last      # today's changes.md from each repo
-herdr plugin action invoke herdr-desk.summary   # preview the summary prompt
-herdr plugin action invoke herdr-desk.list      # discovered repos
-herdr plugin action invoke herdr-desk.sessions-index  # index local agent sessions
-herdr plugin action invoke herdr-desk.sessions  # recent sessions, every agent
+bin/desk status    # daemon + next/last fire per slot
+bin/desk agenda    # upcoming fires per slot, next 7 days
+bin/desk next      # the next 5 fires, soonest first
+bin/desk history   # recent runs (runs.jsonl)
+bin/desk cleanup --dry-run  # what cleanup would remove; `cleanup` removes exactly that
+bin/desk timeline  # one lane per job, next 7 days
+bin/desk heatmap   # 7x24 cron density (heatmap --actual: from the ledger)
+bin/desk analytics # success rate, skip/failure causes, last 30 days
+bin/desk board --html  # static HTML board in the state dir
+bin/desk serve     # dashboard on 127.0.0.1:8787, plus Tailscale when this node is online
+bin/desk last      # today's changes.md from each repo
+bin/desk summary --dry-run  # preview the summary prompt
+bin/desk scan      # discovered repos
+bin/desk sessions index  # index local agent sessions
+bin/desk sessions  # recent sessions, every agent
 bun src/cli.ts context --repo DIR               # per-repo history file for any agent
 bun src/cli.ts config explain --repo DIR        # which layer supplied what
 ```
@@ -375,13 +373,7 @@ dropped, checked once a day.
 `analytics` prints the totals. Nothing leaves the machine today; there is no
 network sender, and a test fails if `src/usage.ts` gains one.
 
-Host-level plugin command log (start / focus hooks, not the schedule itself):
-
-```sh
-herdr plugin log list --plugin herdr-desk --limit 20
-```
-
-State on disk: `~/.local/state/herdr/plugins/herdr-desk/` (`daemon.log`, `runs.jsonl`, `sessions.jsonl`, `context/`).
+State on disk: `~/.local/state/herdr/plugins/herdr-desk/` (override `HERDR_PLUGIN_STATE_DIR`) (`daemon.log`, `runs.jsonl`, `sessions.jsonl`, `context/`).
 
 ### Agent sessions across the machine
 
@@ -423,7 +415,7 @@ The desk never calls a model. `summary` gathers the ledger records since
 `--since` (the whole window, not the last 200), plus each job's `changes.md`
 and `status.md` for every day in it, fences them as data in
 `prompts/summary.md`, and prompts a `<desk>-summary` agent through the same
-Herdr path a job fire uses (first rung of the desk's first job's ladder). The
+rex path a job fire uses (first rung of the desk's first job's ladder). The
 agent writes plain text to `summaries/<time>.txt` in the state dir. With
 `--notify` it then runs `summary --send FILE`, and the desk escapes and sends
 it. Without `--repo` it covers every desk; the cwd must still be a desk, since
@@ -438,7 +430,7 @@ and the token is never committed into a `.herdr-desk.json`.
 
 **What notifies you by default: a job that failed.** That is all. Successes and
 skips are silent, because a channel that says "spawned manager" on every cron
-slot and "no open Herdr session" once per job is a channel you mute — and a
+slot and "no open rex session" once per job is a channel you mute — and a
 muted channel reports nothing at all, including the failure. Four jobs on one
 repo once produced four identical notices in forty minutes for a condition that
 had not changed. The real status of a run is the **merged report** below, written
@@ -448,15 +440,15 @@ counts what every job on the machine is doing.
 Skips and successes are still recorded in `runs.jsonl` and printed to stdout, so
 `status` and `history` still answer "why did this not run".
 
-**The two precondition skips are quiet**: *herdr is not running*, and *no open
-Space for this repo*. A precondition is not something you can act on from a
+**The two precondition skips are quiet**: *rex is not running*, and *no open
+rex session for this repo*. A precondition is not something you can act on from a
 phone, and it recurs on every tick for as long as it holds — announcing one
-turned a single closed Space into a message every 30 minutes, per task, forever.
+turned a single closed session into a message every 30 minutes, per task, forever.
 The run is still recorded in full, so `history` can still tell "the desk never
 ran" from "the desk ran and had nothing to say". A task that needs a skip
 announced can build its result with `preconditionSkip(reason, false)`.
 
-`~/.config/herdr/plugins/herdr-desk/notify.json`:
+`~/.config/herdr/plugins/config/herdr-desk/notify.json` (override `HERDR_PLUGIN_CONFIG_DIR`):
 
 ```json
 {
@@ -658,7 +650,7 @@ string is token-redacted before it can reach `daemon.log` or the ledger.
 Wiring the token:
 
 ```sh
-CFG="$(herdr plugin config-dir herdr-desk)"
+CFG="${HERDR_PLUGIN_CONFIG_DIR:-$HOME/.config/herdr/plugins/config/herdr-desk}"
 printf '{\n  "token": "<paste bot token>",\n  "chatId": "<real chat id>"\n}\n' > "$CFG/notify.json"
 chmod 600 "$CFG/notify.json"
 bun src/cli.ts notify "test" --repo "$PWD" --label desk:github-issues
@@ -735,24 +727,24 @@ Other things that make this safe rather than merely convenient:
 `check` is read-only and safe to run on a timer. Approving is always a separate,
 explicit step.
 
-## Actions
+## Actions and commands
 
 ```sh
-herdr plugin action invoke herdr-desk.start
-herdr plugin action invoke herdr-desk.stop
-herdr plugin action invoke herdr-desk.status
-herdr plugin action invoke herdr-desk.list
-herdr plugin action invoke herdr-desk.history
-herdr plugin action invoke herdr-desk.validate
-herdr plugin action invoke herdr-desk.notify
-herdr plugin action invoke herdr-desk.prompts   # registries and what is approved
-herdr plugin action invoke herdr-desk.summary   # summary prompt preview (dry run)
-herdr plugin action invoke herdr-desk.watch     # poll the cwd's watcher once, print what it saw
-herdr plugin action invoke herdr-desk.watch-status  # every watcher: pending, overflow, fails, last/next poll
-herdr plugin action invoke herdr-desk.watch-test    # run the cwd's watcher: argv, cwd, exit, events
+bin/desk start
+bin/desk stop
+bin/desk status
+bin/desk history
+bin/desk validate
+bin/desk notify MESSAGE --repo DIR
+bin/desk prompts list   # registries and what is approved
+bin/desk summary --dry-run   # summary prompt preview
+bin/desk watch --repo DIR    # poll the repo's watcher once, print what it saw
+bin/desk watch status        # every watcher: pending, overflow, fails, last/next poll
+bin/desk watch test --repo DIR  # run the watcher: argv, cwd, exit, events
 ```
 
-On-demand (plugin actions take no arguments):
+The rex actions are `desk_start`, `desk_stop`, `desk_status`, `desk_hub`, and
+`desk_agenda`. Everything else is a `bin/desk` command. On-demand:
 
 ```sh
 bun src/cli.ts run desk:github-issues --repo /path/to/repo
@@ -760,18 +752,18 @@ bun src/cli.ts report --repo /path/to/repo --settle 45   # merged status notice
 bun src/cli.ts summary --since 1d --repo /path/to/repo    # agent-written summary
 ```
 
-A successful run finds the **already-open** Herdr Space for that repo
-(anyrouter, chmonitor, …), creates a **worktree child** of it, and
-starts the manager there. It will not open a sibling Space at the same
-level. If that project is not open, the run skips. Children are further
-worktrees of the same parent. Writes under `stateDir/<YYYY-MM-DD>/`.
+A successful run finds the rex session that already has that repo open
+(anyrouter, chmonitor, …), creates a worktree under
+`~/.herdr/worktrees/<repo>/desk-<task-slug>`, and starts the manager there as a
+rex terminal labelled `desk:<agentName>`. If no rex session has that repo open,
+the run skips. Children are further worktrees of the same repo. Writes under `stateDir/<YYYY-MM-DD>/`.
 
 ## New repo
 
 1. Add `.herdr-desk.json` (and optional `.herdr-desk/extra.md`).
    `herdr-desk init [PATH]` writes one from `examples/minimal`, named after
    the directory. It never overwrites a config that is already there.
-2. Open the repo as a Herdr workspace once, or list it in plugin `config.json`.
+2. Open the repo in a rex session once (`rex new <name> -c <repo>`), or list it in plugin `config.json`.
 3. Run `herdr-desk check [PATH]` (`init` runs it for you).
 4. Stop. Do not copy this plugin into the repo.
 
@@ -779,8 +771,8 @@ worktrees of the same parent. Writes under `stateDir/<YYYY-MM-DD>/`.
 
 | Item | ok when |
 |------|---------|
-| `herdr` | the Herdr binary and socket exist |
-| `daemon` | `herdr-desk start` is running |
+| `rex` | the rex server is running |
+| `daemon` | `bin/desk start` is running |
 | `config` | the repo's config is present and schema-valid |
 | `prompts` | every task's playbook resolves (bundled, path, or approved `gh:`) |
 | `agent` | the agent kind each task launches is on `PATH` |
@@ -811,14 +803,14 @@ Public aggregate stats: https://telemetry.anyr.workers.dev/herdr-desk
 and updates `CHANGELOG.md`. `feat` / `fix` bump the patch, not 0.2.
 Merge that PR yourself — do not auto-merge it.
 
-Upgrading means reinstalling. See [Update](#update). The daemon does that
+Upgrading means checking out a newer tag. See [Update](#update). The daemon does that
 itself unless the machine `config.json` sets `"autoUpdate": false`.
 `bun src/cli.ts status` reports the installed version.
 
 ## Dev
 
 ```sh
-herdr plugin link .
+bun install
 bun test
 bunx tsc --noEmit
 bunx biome check src

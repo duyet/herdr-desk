@@ -1,53 +1,54 @@
 # Paste to a coding agent: bring this machine's desk up to date
 
-Upgrade herdr-desk and align its behaviour with the other machines, so notices
+Update herdr-desk and align its behaviour with the other machines, so notices
 from every box land in the same channel and read the same way.
 
 ## 1. Find out what is installed
 
 ```sh
-herdr plugin list --json | jq '.result.plugins[] | select(.plugin_id=="herdr-desk")'
+cd <desk checkout>           # usually ~/.local/share/herdr-desk
+git describe --tags --exact-match
+git remote get-url origin
+git status --short
+bin/desk version
 ```
 
 Read and report:
 
-- `source.kind` — `github` or `local`
-- `source.owner` / `source.subdir` — the origin
-- `source.requested_ref` — a pin, if the user set one
-- `plugin_root`, `version`
+- the tag the checkout is on
+- the origin
+- the version
 
-**If `source.kind` is `local`, stop.** That is a linked working tree, not a
-managed install. The user owns it; do not reinstall over it. Report that and ask
-what they want.
+**If the checkout is on a branch, has local changes, or `origin` is not GitHub,
+stop.** That is the user's working tree, not a managed install. `bin/desk update`
+refuses it, and so should you. Report that and ask what they want.
 
 ## 2. Check for a newer version
 
 ```sh
-git -C <plugin_root> fetch origin
-git -C <plugin_root> log --oneline HEAD..@{u}
+bin/desk update --check
 ```
 
 - Nothing new → say "already current" and go to step 5
-- Behind → **show the user what changed before installing.** Read the diff or
-  the changelog; do not upgrade a plugin on a machine that runs unattended jobs
-  without telling them what is about to change
-- A `requested_ref` pin means the user chose a version. Report that a newer one
-  exists and let them decide. Never move them off a pin silently
+- Newer → **show the user what changed before updating.** Read the changelog;
+  do not upgrade a desk on a machine that runs unattended jobs without telling
+  them what is about to change
+- If the user pinned a tag on purpose, report that a newer one exists and let
+  them decide. Never move them off a pin silently
 
 ## 3. Upgrade, in this order
 
 ```sh
-herdr plugin action invoke herdr-desk.stop
-herdr plugin install <owner>/<repo> --yes
-herdr plugin action invoke herdr-desk.start
-herdr plugin action invoke herdr-desk.status
+bin/desk update
+bin/desk status
 ```
 
-Stop → install → start. Installing over a running daemon leaves the old process
-reading files that are being replaced underneath it.
+`update` fetches tags, checks out the new tag, rolls back to the old tag if that
+fails, and restarts the daemon. The daemon also does this once a day unless
+`config.json` sets `"autoUpdate": false`.
 
-Config and state live outside the plugin checkout, so nothing is lost:
-`herdr plugin config-dir herdr-desk` holds `config.json` and `notify.json`, and
+Config and state live outside the checkout, so nothing is lost:
+`~/.config/herdr/plugins/config/herdr-desk` (or `$HERDR_PLUGIN_CONFIG_DIR`) holds `config.json` and `notify.json`, and
 `~/.local/state/herdr/plugins/herdr-desk/` holds the ledger.
 
 **Re-read `notify.json` after the upgrade and confirm it still exists.** A
@@ -59,7 +60,7 @@ this prompt.
 Every machine should report into the **same** chat. Check:
 
 ```sh
-CFG="$(herdr plugin config-dir herdr-desk)"
+CFG="${HERDR_PLUGIN_CONFIG_DIR:-$HOME/.config/herdr/plugins/config/herdr-desk}"
 python3 -c "import json,os,stat,sys;p=sys.argv[1];d=json.load(open(p));m=stat.S_IMODE(os.stat(p).st_mode);print('mode',oct(m),'| token set',bool(d.get('token')),'len',len(d.get('token','')),'| chatId',d.get('chatId'),'| topicId',d.get('topicId'))" "$CFG/notify.json"
 ```
 
@@ -69,7 +70,7 @@ file.
 **If `notify.json` is missing or has no token, stop and ask the user for the
 token.** Do not invent one, do not reuse a token from another machine's config
 without permission, and do not read one out of a repo. The file is
-`~/.config/herdr/plugins/herdr-desk/notify.json`, `chmod 600`.
+`$CFG/notify.json` (by default `~/.config/herdr/plugins/config/herdr-desk/notify.json`), `chmod 600`.
 
 If a token was pasted into this conversation, say plainly that it is now in a
 transcript and should be rotated with @BotFather. Do not bury that.
@@ -120,8 +121,8 @@ over a layering surprise by pinning the field locally.
 ## 6. Check the machine is healthy
 
 ```sh
-herdr plugin action invoke herdr-desk.validate
-bun src/cli.ts status
+bin/desk validate
+bin/desk status
 ```
 
 - `validate` must report 0 errors

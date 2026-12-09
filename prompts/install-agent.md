@@ -8,17 +8,24 @@ hardcode a date. Do not copy this plugin into the target repo.
 ## 1. This machine, once
 
 ```sh
-herdr plugin install duyet/herdr-desk   # or: herdr plugin link <path>
-herdr plugin action invoke herdr-desk.start
-herdr plugin action invoke herdr-desk.status
+git clone https://github.com/duyet/herdr-desk ~/.local/share/herdr-desk
+cd ~/.local/share/herdr-desk
+git checkout <latest vX.Y.Z tag>
+bun install
+bin/desk rex-install        # adds a marked block to ~/.config/rex/init.lua ($REX_CONFIG), then runs `rex config check`
+rex config reload
 ```
 
-Needs Herdr, `bun`, and an authenticated `gh`. Stop there — do not add features
+Then run the rex action `desk_start` (or `bin/desk start`), and check with
+`desk_status` (or `bin/desk status`). `desk_start` runs the daemon in a rex
+session named `desk`. A second start does nothing, because of the pid file.
+
+Needs `rex`, `bun`, `git`, and an authenticated `gh`. See `docs/rex.md`. Stop there — do not add features
 the user did not ask for.
 
 ## 2. Choose the agent, once per machine
 
-`herdr plugin config-dir herdr-desk` prints the path. If `config.json` does not
+The machine config dir is `~/.config/herdr/plugins/config/herdr-desk` (or `$HERDR_PLUGIN_CONFIG_DIR`). If `config.json` does not
 exist, offer to create it. Ask which agents they actually have working — do not
 guess a ladder.
 
@@ -32,7 +39,7 @@ guess a ladder.
 ```
 
 - The ladder is tried **in order**. First rung that starts wins.
-- A rung is a bare Herdr kind (`claude`, `codex`, `grok`, `opencode`) or a
+- A rung is a bare agent kind (`claude`, `codex`, `grok`, `opencode`) or a
   command (`anyr claude --yolo`, `opencode2`, `./scripts/desk-agent.sh`).
 - `permission: yolo` is required for unattended runs. Without it a child that
   hits a permission prompt stops and waits.
@@ -66,7 +73,7 @@ Then:
 
 ```sh
 echo '.herdr-desk/runs/*/' >> .gitignore
-herdr plugin action invoke herdr-desk.status
+bin/desk status
 ```
 
 ## 4. A tree of repos, instead
@@ -92,11 +99,11 @@ they asked about.
 
 ## 5. Open it
 
-A run needs an open Herdr Space for the repo. The desk will not create a
-sibling Space.
+A repo's jobs run only while a rex session has that repo open. The desk will
+not open one for you.
 
 ```sh
-herdr workspace create --cwd <repo>
+rex new <name> -c <repo>
 ```
 
 ## 6. Verify, do not assume
@@ -113,10 +120,9 @@ report, not something to paper over.
 
 ## 7. Tell them
 
-- It fires daily at the cron. Next and last fire: `herdr-desk.status`.
-- The manager lives **inside Herdr**, in a worktree child of the Space they
-  already have open. It is not a crontab, and it will not run a repo that is
-  not open.
+- It fires daily at the cron. Next and last fire: `bin/desk status` (or the `desk_status` action).
+- The manager starts as a rex terminal labelled `desk:<agentName>`, in its
+  own worktree under `~/.herdr/worktrees/<repo>/desk-<task-slug>`. It is not a crontab, and it will not run a repo that no rex session has open.
 - `docs/setup.md` is the full guide.
 
 Stop. Do not add features, and do not edit this plugin's own repo.
