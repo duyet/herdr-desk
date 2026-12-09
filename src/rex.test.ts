@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import {
   closeArgv,
+  daemonArgv,
+  deskSessionId,
   enterArgv,
+  lsArgv,
   parseRun,
   parseSnapshot,
   rexHost,
@@ -14,6 +17,51 @@ import {
 const agent = { name: 'mgr', id: 'block:b1', workspaceId: 'session:s1' }
 
 describe('rex command contracts', () => {
+  test('the daemon opens the desk session when there is none', () => {
+    expect(daemonArgv('/opt/hd')).toEqual([
+      '--autostart=false',
+      'new',
+      'desk',
+      '--window',
+      'daemon',
+      '-c',
+      '/opt/hd',
+      '--',
+      '/opt/hd/bin/desk',
+      'daemon',
+    ])
+  })
+
+  test('the daemon joins the desk session as an unfocused window when it exists', () => {
+    expect(daemonArgv('/opt/hd', 'session:d')).toEqual([
+      '--autostart=false',
+      'window',
+      'new',
+      'daemon',
+      '-s',
+      'session:d',
+      '-c',
+      '/opt/hd',
+      '--focus=false',
+      '--',
+      '/opt/hd/bin/desk',
+      'daemon',
+    ])
+  })
+
+  test('rex ls --json finds the desk session by its label', () => {
+    expect(lsArgv()).toEqual(['--autostart=false', 'ls', '--json'])
+    // The shape `rex ls --json` printed on 2026-12-09.
+    const ls = {
+      sessions: [
+        { session_id: 'session:a', label: 'AnyRouterHQ' },
+        { session_id: 'session:d', label: 'desk' },
+      ],
+    }
+    expect(deskSessionId(ls)).toBe('session:d')
+    expect(deskSessionId({ sessions: [ls.sessions[0]] })).toBeUndefined()
+  })
+
   test('rex run starts the agent unfocused, labelled, in its cwd', () => {
     expect(
       runArgv({
