@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  agentCounts,
+  agentCount,
   type Budget,
   check,
   defaultBudget,
@@ -21,23 +21,8 @@ function host(over: Partial<HostHealth> = {}): HostHealth {
     memAvailable: 8 * 1024 ** 3,
     memTotal: 16 * 1024 ** 3,
     agents: 6,
-    busy: 2,
     running: 1,
     ...over,
-  }
-}
-
-/** A `herdr agent list` listing holding that many sessions in each state. */
-function listing(states: Record<string, number>): unknown {
-  return {
-    result: {
-      agents: Object.entries(states).flatMap(([agent_status, n]) =>
-        Array.from({ length: n }, (_, i) => ({
-          name: `${agent_status}-${i}`,
-          agent_status,
-        })),
-      ),
-    },
   }
 }
 
@@ -70,30 +55,11 @@ describe('check', () => {
     expect(v.breaches[0]).toContain('2.0GB free')
   })
 
-  test('too many open sessions holds a fire', () => {
-    // The desk's own children are the load it is causing.
-    const v = check(host({ agents: 30, busy: 12 }), budget)
+  test('too many running agents holds a fire', () => {
+    // The desk's own agents are the load it is causing.
+    const v = check(host({ agents: 30 }), budget)
     expect(v.ok).toBe(false)
-    expect(v.breaches[0]).toBe('30 sessions (12 working) over 24')
-  })
-
-  test('a desk full of finished managers does not stop the machine', () => {
-    // 2026-10-05: 32 registered sessions, 2 of them working, 150 give-ups in a
-    // day. Counting every registration made the number monotonic, so a
-    // long-lived desk crossed 24 for good and nothing on it ever fired again.
-    const { agents, busy } = agentCounts(
-      listing({ working: 2, idle: 2, done: 28 }),
-    )
-    expect(check(host({ agents, busy }), budget).ok).toBe(true)
-  })
-
-  test('but sessions that are still open do hold a fire', () => {
-    // The same gate, and the reason it exists: idle panes hold a PTY, so a
-    // count that ignored them would re-enter the outage under another name.
-    const { agents, busy } = agentCounts(listing({ working: 30 }))
-    const v = check(host({ agents, busy }), budget)
-    expect(v.ok).toBe(false)
-    expect(v.breaches[0]).toBe('30 sessions (30 working) over 24')
+    expect(v.breaches[0]).toBe('30 agents over 24')
   })
 
   test('the reason names every breach, not just the first', () => {
@@ -134,42 +100,30 @@ describe('defaultBudget', () => {
   })
 })
 
-describe('agentCounts', () => {
-  test('counts open sessions and the working ones among them', () => {
-    // `idle` counts — a parked pane still holds a PTY — and `done` does not,
-    // because a finished manager stays registered for the next prompt.
-    const got = agentCounts({
-      result: {
-        agents: [
-          { name: 'a', agent_status: 'working' },
-          { name: 'b', agent_status: 'working' },
-          { name: 'c', agent_status: 'idle' },
-          { name: 'd', agent_status: 'done' },
-        ],
-      },
+describe('agentCount', () => {
+  test('counts the desk agents still running, nothing else', () => {
+    // An exited agent with its terminal kept open, and the owner's own shells,
+    // are not load the desk is causing.
+    const got = agentCount({
+      sessions: [
+        {
+          id: 'session:s',
+          label: 'app',
+          blocks: [
+            { id: 'block:a', label: 'desk:a', exited: false },
+            { id: 'block:b', label: 'desk:b', exited: false },
+            { id: 'block:c', label: 'desk:c', exited: true },
+            { id: 'block:d', label: 'shell', exited: false },
+          ],
+        },
+      ],
     })
-    expect(got).toEqual({ agents: 3, busy: 2 })
+    expect(got).toBe(2)
   })
 
-  test('a status we do not know counts as open', () => {
-    // A new Herdr state must not silently delete the ceiling the gate enforces.
-    expect(agentCounts(listing({ parked: 5 }))).toEqual({ agents: 5, busy: 0 })
-  })
-
-  test('a row with no status counts as open', () => {
-    // No status is not a free pass: count it, so a Herdr upgrade that drops or
-    // renames the field holds every fire instead of removing the cap.
-    const got = agentCounts({
-      result: {
-        agents: [{ name: 'a' }, { name: 'b' }, { name: 'c' }],
-      },
-    })
-    expect(got).toEqual({ agents: 3, busy: 0 })
-  })
-
-  test('an unreadable listing is zero, never a throw', () => {
-    expect(agentCounts(null)).toEqual({ agents: 0, busy: 0 })
-    expect(agentCounts({})).toEqual({ agents: 0, busy: 0 })
+  test('an unreadable snapshot is zero, never a throw', () => {
+    expect(agentCount(null)).toBe(0)
+    expect(agentCount({})).toBe(0)
   })
 })
 

@@ -17,23 +17,23 @@ const AGENT = /^[a-z][a-z0-9_-]{0,31}$/
 /** Job handle: desk: / local: prefixes, no path separators. */
 const TASK_ID = /^[a-z0-9][a-z0-9_.:-]*$/i
 
-/** A rung: a bare Herdr kind, or a command with arguments. */
+/** A rung: a bare agent kind, or a command with arguments. */
 const RUNG = /^\S[\s\S]*$/
 
-export const HERDR_AGENT_KINDS: ReadonlySet<string> = new Set(agentKindNames())
+export const AGENT_KIND_NAMES: ReadonlySet<string> = new Set(agentKindNames())
 
 /**
- * The run path launches the first rung Herdr can `agent start`; a ladder with
+ * The run path launches the first rung the desk can start; a ladder with
  * none can never run, so it is an error here rather than at every fire.
  */
-function requireHerdrKind(
+function requireAgentKind(
   ladder: string[],
   path: string,
   errors: string[],
 ): void {
-  if (!ladder.some((rung) => HERDR_AGENT_KINDS.has(rung.trim()))) {
+  if (!ladder.some((rung) => AGENT_KIND_NAMES.has(rung.trim()))) {
     errors.push(
-      `${path}: [${ladder.join(', ')}] has no Herdr agent kind (${[...HERDR_AGENT_KINDS].join(', ')})`,
+      `${path}: [${ladder.join(', ')}] has no agent kind the desk can start (${[...AGENT_KIND_NAMES].join(', ')})`,
     )
   }
 }
@@ -49,7 +49,7 @@ function validateKindField(
   } else if (o.agent !== undefined) {
     errors.push(`${path}.kind: ignored because 'agent' is also set`)
   } else {
-    requireHerdrKind([o.kind], `${path}.kind`, errors)
+    requireAgentKind([o.kind], `${path}.kind`, errors)
   }
 }
 
@@ -64,7 +64,7 @@ function validateAgent(raw: unknown, path: string, errors: string[]): void {
     if (!RUNG.test(raw.trim())) {
       errors.push(`${path}: must be an agent kind or command`)
     } else {
-      requireHerdrKind([raw], path, errors)
+      requireAgentKind([raw], path, errors)
     }
     return
   }
@@ -96,7 +96,7 @@ function validateAgent(raw: unknown, path: string, errors: string[]): void {
         }
       })
       if (list.every((rung) => typeof rung === 'string')) {
-        requireHerdrKind(list, `${path}.ladder`, errors)
+        requireAgentKind(list, `${path}.ladder`, errors)
       }
     }
   }

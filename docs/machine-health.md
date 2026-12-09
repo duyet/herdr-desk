@@ -1,7 +1,7 @@
 # Machine health — do not stack node runs
 
 The desk host is a single 15 GB / 4-user machine shared by the manager pane,
-every Herdr worktree child, and unrelated repos. It runs `earlyoom`
+every desk worktree child, and unrelated repos. It runs `earlyoom`
 (`-r 15 -m 15,8 -s 40,20`) configured to evict `node`, `vite`, `tsc`, `make`,
 `cargo`, and `chrome` **first**. Under memory pressure the kernel kills those
 before anything else, so a too-many-parallel-runs failure looks like a
@@ -32,10 +32,10 @@ problem.
 4. **A child that loops tests is a host emergency.** Tell it to stop rather than
    waiting for it to notice:
    ```bash
-   herdr agent prompt <name> "STOP running tests. Host is at <N>GB free / load <N>. \
+   bin/desk tell <name> "STOP running tests. Host is at <N>GB free / load <N>. \
    Do not run vitest, tsc, or builds again. Stop here and go idle."
    ```
-   Prefer a prompt over `send-keys` or killing the pane — the child keeps its
+   Prefer a message over killing the terminal — the child keeps its
    work and its context.
 5. **Prefer merging an open PR over having a child re-implement it.** Two
    children racing to rebuild a fix that is already in review doubles the load

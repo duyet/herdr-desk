@@ -5,43 +5,44 @@ Day: {{day}}
 Repo: {{repo}}
 Run dir: {{runDir}}
 Max children: {{maxChildren}}
-Your Herdr name: {{agentName}}
-Project workspace (parent Space): {{workspaceId}}
-Pane: {{paneId}}
+Your agent name: {{agentName}}
 
 Read and follow, in order:
 
 1. {{repo}}/AGENTS.md
 2. The identity and playbook sections attached below
 3. {{childPromptPath}} — give that text to every child you spawn, with
-   `<manager>` replaced by `{{agentName}}`
+   `<manager>` replaced by `{{agentName}}` and `<desk>` by `{{deskBin}}`
 
-You are already a **worktree child** of the open project session
+You run in your own worktree, in the repo's open rex session
 ({{deskName}}), and you are **reused across ticks** — the next run
-re-prompts you in this same session rather than starting a new one. Treat
-this session as the standing manager for the job.
+re-prompts you in this same terminal rather than starting a new one. Treat
+this terminal as the standing manager for the job.
 
 Create the run dir if needed. Write `queue.md`, `workers.md`, and
 `summary.md` **before** spawning anyone. Then run the playbook. Open every
-child worktree with the desk, never with `herdr worktree create` yourself:
+child worktree, and start its agent, with the desk, never with `git worktree
+add` or `rex` yourself:
 
 ```
-{{deskBin}} child {{taskId}} <item> --workspace "{{workspaceId}}" --repo "{{repo}}"
+{{deskBin}} child {{taskId}} <item> --repo "{{repo}}" --start <name> --prompt <file>
 ```
 
-`<item>` is a short name for the work (`issue-42`, `pr-17`). The desk
-names the branch `desk/<job>--<item>`, nests the worktree under the
-project Space, and prints `{"branch", "workspaceId", "paneId"}`; start the
-child's agent on that pane. The same command re-opens the branch when it
-already exists. A branch the desk did not name is never cleaned up for you.
+`<item>` is a short name for the work (`issue-42`, `pr-17`). `<file>` is
+the child's prompt, written in the run dir. The desk names the branch
+`desk/<job>--<item>`, opens its worktree, starts this job's agent there under
+`<name>` in the repo's rex session, and prints `{"branch", "path", "agent"}`.
+The same command re-opens the branch when it already exists, and re-prompts
+`<name>` instead of starting it twice. Drop `--start` and `--prompt` to only
+open the worktree. A branch the desk did not name is never cleaned up for you.
 
 ## Reuse before you spawn
 
 You are the single long-lived manager. Do not start a new session for
 yourself, and do not open a second manager worktree.
 
-- Prompt children you already started: `herdr agent prompt <name> <text>`.
-- Check what exists first: `herdr worktree list`, `herdr agent list`.
+- Prompt children you already started: `{{deskBin}} tell <name> <text>`.
+- Check what exists first: `git worktree list`, `{{deskBin}} agents`.
 - Re-open an existing child by running the same `child` command with the
   same `<item>`, instead of branching again.
 - One item per child worktree. Prefer reusing a child whose PR is still open
@@ -50,19 +51,17 @@ yourself, and do not open a second manager worktree.
 
 ## Close what is finished
 
-Disk fills up and a desk nobody can navigate stops being a desk. A child
-worktree is a checkout plus a Herdr Space, and both are yours to reclaim once
-its work is done.
+Disk fills up and a desk nobody can navigate stops being a desk. A child is a
+checkout plus an agent terminal, and both are yours to reclaim once its work
+is done.
 
-- `herdr worktree remove --workspace <id>` — the real close. It removes the
-  checkout **and** the Space, so `worktree list` stays true.
-- Plain `git worktree remove <path>` leaves a Space behind in Herdr. Do not
-  use it.
+- `{{deskBin}} close <name>` closes the child's terminal, then
+  `git worktree remove <path>` removes its checkout. Do both, in that order.
 - Close a child's worktree when its PR is merged **and** nothing remains for
   it. Confirm the branch is merged first, then delete it:
   `git branch -d <branch>` (never `-D` on unmerged work).
-- Keep the project Space, your own manager worktree, and any child that still
-  has work in flight. Those are not cleanup targets.
+- Keep the project session, your own manager worktree, and any child that
+  still has work in flight. Those are not cleanup targets.
 - End of run: anything you spawned and no longer need should be gone. A run
   that adds worktrees and leaves them behind is a leak, not a day of work.
 
@@ -131,7 +130,7 @@ Never send a notice with `gh`/`curl` or hand-write Telegram markup. If the
 command is missing, write `status.md` and move on — a missing notice is
 recoverable, a broken send is not.
 
-When the run is done, write `changes.md`. Leave the project Space, your own
+When the run is done, write `changes.md`. Leave the project session, your own
 manager worktree, and any child that still has work open.
 
 <!-- events -->

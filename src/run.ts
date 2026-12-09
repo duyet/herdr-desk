@@ -1,6 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { launchKind } from './agents'
+import { launchArgv, launchKind } from './agents'
 import { tryClaim } from './claim'
 import {
   type LoadedDesk,
@@ -11,25 +11,25 @@ import {
 import { dayKey } from './day'
 import { clearFailures, recordAnnounced, shouldAnnounce } from './failures'
 import type { NoticeLevel } from './format'
-import {
-  herdrCall,
-  herdrReady,
-  isAgentLive,
-  type ListedAgent,
-  type ListedWorkspace,
-  listedWorkspaces,
-  namedAgents,
-  pickPane,
-  projectWorkspaceForRepo,
-} from './herdr'
 import { type RunTrigger, recordRun } from './history'
+import {
+  type Agent,
+  agentNamed,
+  agentsIn,
+  type Host,
+  type HostState,
+  projectWorkspaceForRepo,
+  promptLine,
+  type Workspace,
+} from './host'
 import { markRunning, markSettled } from './hub'
 import { briefReason, noticeBody, notify, resolveNotify } from './notify'
 import { assembleManagerPrompt, taskVars } from './prompt'
+import { rexHost } from './rex'
 import { track } from './usage'
 import { claimEvents, restoreEvents } from './watch'
+import { ensureWorktree, listWorktrees } from './worktree'
 import {
-  hasLiveAgentIn,
   isStaleCheckoutError,
   refreshStaleManagerWorktree,
   staleCheckoutForTask,
@@ -118,6 +118,8 @@ export async function runTask(opts: {
   taskId?: string
   /** Recorded so a fire is told apart from a cron slot. */
   trigger?: RunTrigger
+  /** The multiplexer the manager runs in; rex unless a test says otherwise. */
+  host?: Host
 }): Promise<RunResult> {
   const config = loadDeskConfig(opts.repo)
   const repo = config.repo ?? opts.repo
@@ -125,7 +127,14 @@ export async function runTask(opts: {
   const started = Date.now()
   track({ kind: 'run.started', repo, task: task.id })
   try {
-    const result = await execute(config, repo, task, opts.trigger, started)
+    const result = await execute(
+      config,
+      repo,
+      task,
+      opts.trigger,
+      started,
+      opts.host ?? rexHost(),
+    )
     // Reaching the manager means the job is no longer broken in the way it was.
     // Clearing here is what makes the *next* fault on this job announce, instead
     // of being held back as a repeat of one that is already over.
@@ -290,6 +299,7 @@ async function execute(
   task: TaskConfig,
   trigger: RunTrigger | undefined,
   started: number,
+  host: Host,
 ): Promise<RunResult> {
   assertOwnWorktree(config.tasks, task)
   const day = dayKey()
@@ -319,29 +329,26 @@ async function execute(
     return result
   }
 
-  const ready = herdrReady()
+  const ready = await host.ready()
   if (!ready.ok) {
-    if (ready.reason.includes('socket')) {
-      console.log(`${ready.reason} — skip`)
-      // Quiet: herdr being down is a machine-level fact that repeats on every
-      // tick, not a per-job problem. The run is still recorded.
-      settleHub(repo, task.id, config.name, 'skip', 'herdr is not running')
-      return done(preconditionSkip(ready.reason))
-    }
-    throw new Error(ready.reason)
+    console.log(`${ready.reason} — skip`)
+    // Quiet: rex being down is a machine-level fact that repeats on every
+    // tick, not a per-job problem. The run is still recorded.
+    settleHub(repo, task.id, config.name, 'skip', 'rex is not running')
+    return done(preconditionSkip(ready.reason))
   }
 
-  const listed = listedWorkspaces(await herdrCall(['workspace', 'list']))
-  const project = projectWorkspaceForRepo(listed, {
+  const state = await host.state()
+  const project = projectWorkspaceForRepo(state.workspaces, {
     repo,
     name: config.name,
   })
   if (!project) {
     // The full reason, with the path and the policy, goes to stdout and to
     // history where it is a diagnosable record. The notice headline and the hub
-    // cell get the verdict alone — 35 characters instead of 108, and a closed
-    // Space is not something a reader can act on from a phone.
-    const reason = `no open Herdr session for ${config.name} (${repo}) — skip; will not create a sibling Space`
+    // cell get the verdict alone, and a closed session is not something a
+    // reader can act on from a phone.
+    const reason = `no open rex session for ${config.name} (${repo}) — skip; open one in the repo to run its jobs`
     console.log(reason)
     // Settled as `skip`, not left running: a repo that is never opened would
     // otherwise be counted as in-flight forever and go stale into a false
@@ -351,14 +358,13 @@ async function execute(
       task.id,
       config.name,
       'skip',
-      `no open Herdr session for ${config.name}`,
+      `no open rex session for ${config.name}`,
     )
     return done(preconditionSkip(reason))
   }
 
-  // One long-lived manager session per task. Prompt the session that is already
-  // registered — running or finished — and only fork a new worktree when
-  // nothing is registered to prompt. The manager's branch is also stable across
+  // One long-lived manager per task. Prompt the agent that is still running,
+  // and only start a new one, in the task's own worktree, when none is. The manager's branch is also stable across
   // days, so a daily tick re-prompts the same session instead of stacking a new
   // workspace + pane per run.
   //
@@ -367,7 +373,7 @@ async function execute(
   // arrived while the cron path was also working: the cron run would carry an
   // empty prompt past a real event, and only the watch step would know to come
   // back for it. Placed after the precondition checks, deliberately: a run that
-  // skipped because Herdr was down has done no work, and eating the queue on a
+  // skipped because rex was down has done no work, and eating the queue on a
   // skip is how ten events vanish with nothing anywhere saying they were never
   // run.
   const claim = tryClaim(spawnClaimPath(repo, task), claimMaxAgeMs(task))
@@ -384,9 +390,10 @@ async function execute(
       day,
       runDir,
       project,
-      listed,
+      state,
       done,
       trigger,
+      host,
     )
   } finally {
     claim.release()
@@ -399,10 +406,11 @@ async function promptOrSpawn(
   task: TaskConfig,
   day: string,
   runDir: string,
-  project: { workspaceId: string },
-  listed: ListedWorkspace[],
+  project: Workspace,
+  state: HostState,
   done: (result: RunResult) => RunResult,
   trigger: RunTrigger | undefined,
+  host: Host,
 ): Promise<RunResult> {
   const events = claimEvents(repo, task.id)
   if (events.length) {
@@ -413,63 +421,11 @@ async function promptOrSpawn(
   }
 
   try {
-    const allAgents = namedAgents(await herdrCall(['agent', 'list']))
-    const vars = taskVars({
-      config,
-      task,
-      repo,
-      day,
-      runDir,
-      workspaceId: project.workspaceId,
-      trigger,
-      events,
-    })
-
-    // Marked before the prompt is sent, not after: the work starts when the
-    // manager is prompted, and a run that dies in the prompt call has to look
-    // started-and-failed rather than never having happened.
-    const registered = managerToPrompt(allAgents, listed, task)
-    if (registered) {
-      markRunning({ repo, task: task.id, desk: config.name })
-      await herdrCall([
-        'agent',
-        'prompt',
-        registered,
-        assembleManagerPrompt({ ...vars, agentName: registered }),
-      ])
-      return done({ prompted: true })
-    }
-
-    const kind = launchKind(task.agent.ladder)
-    const label = `${config.name} ${task.id}`
-    const child = await spawnDeskWorktree(
-      project.workspaceId,
-      task,
-      label,
-      repo,
-      allAgents,
-    )
-    track({ kind: 'child.spawned', repo, task: task.id, agent: kind })
-    const paneId = child.paneId
-    const childWorkspaceId = child.workspaceId
-    const workspaceId = project.workspaceId
-    await Bun.sleep(2000)
-    markRunning({ repo, task: task.id, desk: config.name })
-    await herdrCall([
-      'agent',
-      'start',
-      task.agentName,
-      '--kind',
-      kind,
-      '--pane',
-      paneId,
-      '--timeout',
-      String(task.agent.timeoutMs ?? 180000),
-    ])
-    await herdrCall([
-      'agent',
-      'prompt',
-      task.agentName,
+    // One file per fire: an earlier prompt the agent has not read yet is not
+    // overwritten by the next one.
+    const promptPath = join(runDir, `prompt-${fireStamp()}.md`)
+    writeFileSync(
+      promptPath,
       assembleManagerPrompt(
         taskVars({
           config,
@@ -477,13 +433,32 @@ async function promptOrSpawn(
           repo,
           day,
           runDir,
-          workspaceId,
-          paneId,
           trigger,
           events,
         }),
       ),
-    ])
+    )
+
+    // Marked before the prompt is sent, not after: the work starts when the
+    // manager is prompted, and a run that dies in the prompt call has to look
+    // started-and-failed rather than never having happened.
+    const live = managerToPrompt(state.agents, task)
+    if (live) {
+      markRunning({ repo, task: task.id, desk: config.name })
+      await host.prompt(live, promptLine(promptPath))
+      return done({ prompted: true })
+    }
+
+    const kind = launchKind(task.agent.ladder)
+    const checkout = await spawnDeskWorktree(task, repo, state.agents)
+    track({ kind: 'child.spawned', repo, task: task.id, agent: kind })
+    markRunning({ repo, task: task.id, desk: config.name })
+    const agent = await host.startAgent({
+      workspaceId: project.id,
+      name: task.agentName,
+      cwd: checkout,
+      argv: launchArgv(kind, promptLine(promptPath), task.agent.permission),
+    })
     writeFileSync(
       join(runDir, 'spawn.json'),
       `${JSON.stringify(
@@ -491,9 +466,9 @@ async function promptOrSpawn(
           day,
           task: task.id,
           agent: task.agentName,
-          workspaceId,
-          childWorkspaceId,
-          paneId,
+          workspaceId: project.id,
+          agentId: agent.id,
+          checkout,
           startedAt: new Date().toISOString(),
         },
         null,
@@ -508,6 +483,10 @@ async function promptOrSpawn(
     restoreEvents(repo, task.id, events)
     throw err
   }
+}
+
+function fireStamp(at = new Date()): string {
+  return at.toISOString().slice(11, 19).replaceAll(':', '')
 }
 
 /**
@@ -575,45 +554,16 @@ export function isManagerCheckout(path: string, task: TaskConfig): boolean {
 }
 
 /**
- * The registered session this run must prompt, or `null` to start a new one.
+ * The running manager this fire must prompt, or `undefined` to start one.
  *
- * A name Herdr already holds cannot be started twice: `agent start` is refused
- * with `agent_name_taken`, and the refusal names the very pane and checkout
- * holding it. On 2026-09-28 that cost 20 `chmonitor local:prod` fires in 95
- * seconds, during a live origin outage — the manager was registered the whole
- * time. So a session is promptable whenever it is still there, running or
- * finished, and `agent start` is reachable only for a name nobody holds.
- *
- * A session under the task's legacy name (the default every task of a desk
- * once shared) is only this task's when it sits in this task's manager
- * checkout, live or not: that shared name says nothing about which job owns it.
+ * An agent that exits closes its terminal, so a listed agent is a running one:
+ * it is prompted wherever it runs, and a second one is never started beside it.
  */
 export function managerToPrompt(
-  agents: ListedAgent[],
-  workspaces: ListedWorkspace[],
+  agents: Agent[],
   task: TaskConfig,
-): string | null {
-  const checkoutOf = (agent: ListedAgent): string => {
-    const ws = workspaces.find((w) => w.workspaceId === agent.workspaceId)
-    return ws ? (ws.checkoutPath ?? '') : (agent.cwd ?? '')
-  }
-  for (const agent of agents) {
-    if (agent.name !== task.agentName) continue
-    // A running session is promptable by name; it needs no checkout match,
-    // because a prompt does not need the worktree to be open.
-    if (isAgentLive(agent)) return agent.name
-    if (!agent.paneId || !agent.workspaceId) continue
-    // A finished one only counts while its checkout is still on disk and still
-    // this task's manager worktree. A deleted worktree means the pane is gone
-    // too, and there is nothing left to prompt.
-    if (isManagerCheckout(checkoutOf(agent), task)) return agent.name
-  }
-  if (!task.legacyAgentName) return null
-  for (const agent of agents) {
-    if (agent.name !== task.legacyAgentName) continue
-    if (isManagerCheckout(checkoutOf(agent), task)) return agent.name
-  }
-  return null
+): Agent | undefined {
+  return agentNamed(agents, task.agentName)
 }
 
 /**
@@ -666,76 +616,81 @@ async function resolveBaseRef(repo: string): Promise<string> {
 }
 
 /**
- * Worktree child of the open project Space — never a sibling workspace.
+ * The task's manager worktree, opened from the repo's base ref when missing.
  *
- * `worktree open` re-attaches an existing branch, so a manager worktree that
- * is still on disk is reused rather than duplicated.
+ * A stale manager checkout blocks `git worktree add`. Back it up, remove it,
+ * then open a fresh one, so a crashed tick heals itself instead of failing
+ * forever before the playbook starts.
  */
 export async function spawnDeskWorktree(
-  parentWorkspaceId: string,
   task: TaskConfig,
-  label: string,
   repo: string,
-  agents: ListedAgent[] = [],
-): Promise<{ paneId: string; workspaceId: string }> {
+  agents: Agent[] = [],
+): Promise<string> {
   const branch = deskWorktreeBranch(task)
   const base = await resolveBaseRef(repo)
   try {
-    return await openWorktree(parentWorkspaceId, branch, label, repo, base)
+    return await ensureWorktree(repo, branch, base)
   } catch (err) {
-    // A stale manager checkout blocks both open and create. Back it up, close
-    // its workspace, remove it, then open a fresh one, so a crashed tick heals
-    // itself instead of failing forever before the playbook starts.
     if (!isStaleCheckoutError(err)) throw err
-    const stale = staleCheckoutForTask(
-      await herdrCall(['worktree', 'list', '--cwd', repo]),
-      task.id,
-    )
-    if (!stale || hasLiveAgentIn(agents, stale.path)) throw err
+    const stale = staleCheckoutForTask(await listWorktrees(repo), repo, task.id)
+    if (!stale || agentsIn(agents, stale.path).length > 0) throw err
     const notes = await refreshStaleManagerWorktree(repo, stale, base)
     if (notes.length === 0) throw err
     console.error(`herdr-desk: refreshed stale ${branch}: ${notes.join(', ')}`)
-    return openWorktree(parentWorkspaceId, branch, label, repo, base)
+    return ensureWorktree(repo, branch, base)
   }
 }
 
-/** Re-open `branch` under the project Space, or create it from the base ref. */
-export async function openWorktree(
-  parentWorkspaceId: string,
-  branch: string,
-  label: string,
+/** A child worktree for one item of a manager's run, from the base ref. */
+export async function openChildWorktree(
   repo: string,
+  task: TaskConfig,
+  item: string,
   baseRef?: string,
-): Promise<{ paneId: string; workspaceId: string }> {
-  const base = baseRef ?? (await resolveBaseRef(repo))
-  let created: unknown
-  try {
-    created = await herdrCall([
-      'worktree',
-      'open',
-      '--workspace',
-      parentWorkspaceId,
-      '--branch',
-      branch,
-      '--label',
-      label,
-      '--no-focus',
-    ])
-  } catch {
-    created = await herdrCall([
-      'worktree',
-      'create',
-      '--workspace',
-      parentWorkspaceId,
-      '--branch',
-      branch,
-      '--base',
-      base,
-      '--label',
-      label,
-      '--no-focus',
-    ])
+): Promise<{ branch: string; path: string }> {
+  const branch = childBranch(task, item)
+  const path = await ensureWorktree(
+    repo,
+    branch,
+    baseRef ?? (await resolveBaseRef(repo)),
+  )
+  return { branch, path }
+}
+
+/**
+ * The child's agent, in its worktree: prompted when one by that name already
+ * runs, started with the job's agent in the repo's rex session otherwise. A
+ * manager calls this through `desk child --start`, so it never needs rex's
+ * own commands.
+ */
+export async function startChildAgent(opts: {
+  repo: string
+  task: TaskConfig
+  name: string
+  cwd: string
+  promptPath: string
+  host?: Host
+}): Promise<'started' | 'prompted'> {
+  const host = opts.host ?? rexHost()
+  const state = await host.state()
+  const line = promptLine(resolve(opts.promptPath))
+  const live = agentNamed(state.agents, opts.name)
+  if (live) {
+    await host.prompt(live, line)
+    return 'prompted'
   }
-  const pane = pickPane(created)
-  return { paneId: pane.paneId, workspaceId: pane.workspaceId }
+  const project = projectWorkspaceForRepo(state.workspaces, {
+    repo: opts.repo,
+    name: loadDeskConfig(opts.repo).name,
+  })
+  if (!project) throw new Error(`no open rex session for ${opts.repo}`)
+  const kind = launchKind(opts.task.agent.ladder)
+  await host.startAgent({
+    workspaceId: project.id,
+    name: opts.name,
+    cwd: opts.cwd,
+    argv: launchArgv(kind, line, opts.task.agent.permission),
+  })
+  return 'started'
 }

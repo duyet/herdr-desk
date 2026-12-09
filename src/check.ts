@@ -17,9 +17,9 @@ import {
   resolveTaskPromptPath,
 } from './config'
 import { daemonPid } from './daemon'
-import { herdrReady } from './herdr'
 import { pluginStateDir } from './paths'
 import { GH_PREFIX } from './registry'
+import { rexBin, whoamiArgv } from './rex'
 
 /**
  * First-run check for a repo adopting herdr-desk.
@@ -41,7 +41,7 @@ export type CheckResult = {
 }
 
 export type CheckDeps = {
-  herdr: () => { ok: true } | { ok: false; reason: string }
+  rex: () => { ok: true } | { ok: false; reason: string }
   daemonPid: () => number | null
   /** Absolute path of a command on PATH, or null. */
   which: (cmd: string) => string | null
@@ -96,12 +96,12 @@ function needsGitHub(ctx: CheckContext, desk: LoadedDesk): string[] {
 
 export const CHECKS: readonly Check[] = [
   {
-    name: 'herdr',
+    name: 'rex',
     run: ({ deps }) => {
-      const r = deps.herdr()
+      const r = deps.rex()
       return r.ok
-        ? ok('installed and socket present')
-        : problem(r.reason, 'install Herdr and open it once: herdr')
+        ? ok('server running')
+        : problem(r.reason, 'install rex and start its server: rex ls')
     },
   },
   {
@@ -221,7 +221,20 @@ export const CHECKS: readonly Check[] = [
 ]
 
 export const realDeps: CheckDeps = {
-  herdr: () => herdrReady(),
+  rex: () => {
+    try {
+      execFileSync(rexBin(), whoamiArgv(), {
+        timeout: 5_000,
+        stdio: 'ignore',
+      })
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `rex not reachable: ${(err as Error).message}`,
+      }
+    }
+  },
   daemonPid,
   which: (cmd) => Bun.which(cmd),
   exec: (argv, cwd) => {

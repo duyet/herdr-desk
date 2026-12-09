@@ -7,9 +7,10 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { findConfigPath, type LoadedDesk, loadDeskConfig } from './config'
-import { herdrCall, type ListedWorkspace, listedWorkspaces } from './herdr'
+import type { Host, Workspace } from './host'
 import { findGroupLayers, globalRepoRoots } from './layers'
 import { pluginStateDir } from './paths'
+import { rexHost } from './rex'
 import { watchRepo } from './watch'
 
 export type Discovered = {
@@ -49,22 +50,17 @@ export function rememberRepos(
   writeFileSync(knownPath(), `${JSON.stringify({ repos: merged }, null, 2)}\n`)
 }
 
-/** Open workspaces, or why Herdr could not list them. */
-async function listWorkspaces(): Promise<ListedWorkspace[] | Error> {
+/** Open sessions, or why rex could not list them. */
+async function listWorkspaces(host: Host): Promise<Workspace[] | Error> {
   try {
-    return listedWorkspaces(await herdrCall(['workspace', 'list']))
+    return (await host.state()).workspaces
   } catch (err) {
     return err instanceof Error ? err : new Error(String(err))
   }
 }
 
-function workspaceRepoRoots(listed: ListedWorkspace[]): string[] {
-  const roots: string[] = []
-  for (const w of listed) {
-    const root = w.repoRoot ?? w.cwd ?? w.checkoutPath
-    if (root) roots.push(resolve(root))
-  }
-  return [...new Set(roots)]
+function workspaceRepoRoots(listed: Workspace[]): string[] {
+  return [...new Set(listed.flatMap((w) => w.roots.map((r) => resolve(r))))]
 }
 
 /**
@@ -135,10 +131,10 @@ export type Discovery = {
   /** Repos that have a config the running plugin cannot read. Never fatal. */
   failed: LoadFailure[]
   /**
-   * The `workspace list` this discovery read, or why it failed. Returned so a
-   * tick that also needs the list does not spawn Herdr for it a second time.
+   * The sessions this discovery read, or why it failed. Returned so a tick
+   * that also needs them does not ask rex a second time.
    */
-  workspaces: ListedWorkspace[] | Error
+  workspaces: Workspace[] | Error
 }
 
 /**
@@ -164,8 +160,8 @@ function canonicalRepo(repo: string): string {
   }
 }
 
-export async function discoverAll(): Promise<Discovery> {
-  const workspaces = await listWorkspaces()
+export async function discoverAll(host: Host = rexHost()): Promise<Discovery> {
+  const workspaces = await listWorkspaces(host)
   const live = workspaces instanceof Error ? [] : workspaceRepoRoots(workspaces)
   const extras = globalRepoRoots()
   const remembered = loadKnownRepos()
@@ -202,8 +198,8 @@ export async function discoverAll(): Promise<Discovery> {
 }
 
 /** Open workspaces + remembered + plugin config extras. */
-export async function discoverDesks(): Promise<Discovered[]> {
-  return (await discoverAll()).desks
+export async function discoverDesks(host?: Host): Promise<Discovered[]> {
+  return (await discoverAll(host)).desks
 }
 
 /**
@@ -237,7 +233,7 @@ export function formatScan(
     lines.push(`error  ${f.repo}  ${firstLine(f.error)}`)
   }
   if (lines.length === 0)
-    return 'no desks (no open workspace has .herdr-desk.json)'
+    return 'no desks (no open rex session has .herdr-desk.json)'
   return lines.join('\n')
 }
 

@@ -27,7 +27,6 @@ const dash: Dashboard = {
     memAvailable: 4e9,
     memTotal: 8e9,
     agents: 1,
-    busy: 0,
     running: 0,
   },
   budget: { maxLoadPerCore: 1.5, minMemAvailable: 3e9, maxAgents: 6 },
@@ -64,7 +63,7 @@ describe('handle', () => {
     expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8')
     const html = await res.text()
     expect(html).toContain('<h1>desk</h1>')
-    expect(html).toContain('1 sessions')
+    expect(html).toContain('1 desk agents running')
   })
 
   test('GET /api/dashboard is the dash --json object', async () => {

@@ -56,9 +56,7 @@ import { oneWatchedTask, watchedRows } from './watchTarget'
 const HOST_ENV = [
   'HERDR_PLUGIN_STATE_DIR',
   'HERDR_PLUGIN_CONFIG_DIR',
-  'HERDR_BIN_PATH',
-  'HERDR_BIN',
-  'HERDR_SOCKET_PATH',
+  'REX_BIN',
   'HERDR_DESK_TELEGRAM_TOKEN',
   'HERDR_DESK_TELEGRAM_CHAT_ID',
 ] as const
@@ -740,8 +738,6 @@ describe('the manager prompt', () => {
     repo: '/tmp/repo',
     day: '2026-10-05',
     runDir: '/tmp/repo/.herdr-desk/runs/pr-watch/2026-10-05',
-    workspaceId: 'ws-1',
-    paneId: 'pane-1',
   }
 
   test('a cron run with an empty queue is byte-identical to before', () => {
@@ -970,12 +966,10 @@ describe('the watch step in the tick', () => {
       join(state, 'known-repos.json'),
       `${JSON.stringify({ repos: [repo] })}\n`,
     )
-    process.env.HERDR_BIN_PATH = join(state, 'no-herdr')
-    process.env.HERDR_SOCKET_PATH = join(state, 'herdr.sock')
+    process.env.REX_BIN = join(state, 'no-rex')
     process.env.HERDR_PLUGIN_CONFIG_DIR = tempDir('herdr-desk-config-')
     delete process.env.HERDR_DESK_TELEGRAM_TOKEN
     delete process.env.HERDR_DESK_TELEGRAM_CHAT_ID
-    process.env.HERDR_BIN = join(state, 'no-herdr')
     return repo
   }
 
@@ -1194,6 +1188,9 @@ describe('the watch step in the tick', () => {
     expect(t?.paused).toBe(1)
     expect(t?.pending).toEqual([])
 
+    // The script's cursor moved past the event while the task was paused, so
+    // the next poll has nothing new: anything that fires now came from a queue.
+    writeFileSync(join(repo, 'watch.ts'), 'process.stdout.write("")\n')
     const resumed = await watchStep(
       [discovered(repo)],
       new Date(AT.getTime() + 120_000),
@@ -1244,9 +1241,7 @@ describe('the watch command line', () => {
         ...process.env,
         HERDR_PLUGIN_STATE_DIR: state,
         HERDR_PLUGIN_CONFIG_DIR: tempDir('herdr-desk-cfg-'),
-        HERDR_BIN_PATH: join(state, 'no-herdr'),
-        HERDR_BIN: join(state, 'no-herdr'),
-        HERDR_SOCKET_PATH: join(state, 'herdr.sock'),
+        REX_BIN: join(state, 'no-rex'),
         HERDR_DESK_TELEGRAM_TOKEN: '',
         HERDR_DESK_TELEGRAM_CHAT_ID: '',
       },

@@ -19,10 +19,10 @@ export type Schedule = string | string[]
  * Resolved agent selection.
  *
  * `ladder` is ordered by preference: the first rung is tried first, and a
- * failure escalates down the list. A rung is either a bare Herdr agent kind
+ * failure escalates down the list. A rung is either a bare agent kind
  * (`claude`) or a command (`anyr claude --yolo`, `opencode2`,
  * `./scripts/desk-agent.sh`). The daemon starts the first rung that is a
- * Herdr kind (`launchKind` in `agents.ts`); command rungs are skipped.
+ * known kind (`launchKind` in `agents.ts`); command rungs are skipped.
  */
 export type AgentSpec = {
   ladder: string[]
@@ -33,12 +33,12 @@ export type AgentSpec = {
 }
 
 /**
- * Defaults preserve 0.1.x behaviour exactly. The default rung stays `grok`
- * because every repo that never set `kind` was running grok; changing it would
- * silently switch agents on upgrade.
+ * The ladder for a repo and machine that never set one. It must be a CLI the
+ * desk can launch (see `AGENT_KINDS`): the herdr build defaulted to grok, which
+ * the desk has no launch line for, so that default would fail every fire.
  */
 export const DEFAULT_AGENT: AgentSpec = {
-  ladder: ['grok'],
+  ladder: ['claude'],
   permission: 'default',
 }
 

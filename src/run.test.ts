@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,9 +9,10 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { $ } from 'bun'
 import type { TaskConfig } from './config'
 import { recordAnnounced, shouldAnnounce } from './failures'
-import type { ListedAgent } from './herdr'
+import type { Agent, Host, HostState, StartAgent } from './host'
 import {
   announceable,
   announceBody,
@@ -26,6 +26,7 @@ import {
   preconditionSkip,
   runDirFor,
   runTask,
+  startChildAgent,
   writeLatestPointer,
 } from './run'
 
@@ -273,7 +274,7 @@ describe('childBranch', () => {
 describe('isManagerCheckout', () => {
   const babysit: TaskConfig = { ...base, id: 'local:babysit' }
 
-  test('matches the dashed directory Herdr actually creates', () => {
+  test('matches the dashed directory the desk creates', () => {
     // The live shape: branch `desk/local-babysit`, directory
     // `desk-local-babysit`. The old check compared the branch against the path,
     // never matched, and every finished manager then hit `agent_name_taken` on
@@ -308,92 +309,57 @@ describe('isManagerCheckout', () => {
 
 describe('managerToPrompt', () => {
   const prod: TaskConfig = { ...base, id: 'local:prod', agentName: 'chm-prod' }
-
-  // The shape that lost 20 `chmonitor local:prod` fires in 95 seconds on
-  // 2026-09-28: `chm-prod` is registered and finished, its worktree is
-  // `desk-local-prod` because Herdr dashes the branch's slash, and the
-  // workspace list no longer carries it. Nothing matched, so every run reached
-  // `agent start` on a name Herdr was already holding.
-  const registered: ListedAgent = {
+  const running: Agent = {
     name: 'chm-prod',
-    status: 'done',
-    paneId: 'wAY:p1',
-    workspaceId: 'wAY',
-    cwd: '/home/duyet/.herdr/worktrees/chmonitor/desk-local-prod',
+    id: 'block:m',
+    workspaceId: 'session:other',
+    cwd: '/w/chmonitor/desk-local-prod',
   }
 
-  test('prompts a registered-but-unlisted manager, never starts one', () => {
-    expect(managerToPrompt([registered], [], prod)).toBe('chm-prod')
+  test('prompts the running manager wherever it runs, never starts a second', () => {
+    expect(managerToPrompt([running], prod)).toBe(running)
   })
 
-  test('prompts a manager that is still working', () => {
-    // `cwd` is left off: `isAgentLive` calls a session whose cwd is gone dead,
-    // and no checkout at that path exists on a CI runner.
+  test('starts one only when no agent holds the name', () => {
     expect(
-      managerToPrompt([{ name: 'chm-prod', status: 'working' }], [], prod),
-    ).toBe('chm-prod')
-  })
-
-  test('starts a session only for a name nobody holds', () => {
-    // The other half of the rule. Without it the test above could pass for the
-    // wrong reason — by answering true no matter what Herdr reported.
-    expect(managerToPrompt([], [], prod)).toBeNull()
-  })
-
-  test('starts when the registered manager’s worktree is gone', () => {
-    // Its pane went with the checkout, so there is nothing left to prompt.
-    expect(managerToPrompt([{ ...registered, cwd: '' }], [], prod)).toBeNull()
-  })
-
-  // Before task ids named the session, every job of a desk defaulted to the
-  // one `<desk>-desk` name. A desk upgraded mid-life still has that session.
-  describe('legacy shared name', () => {
-    const migrated: TaskConfig = {
-      ...prod,
-      agentName: 'chmonitor-desk-local-prod',
-      legacyAgentName: 'chm-desk',
-    }
-    const legacy = (cwd: string, status = 'done'): ListedAgent => ({
-      ...registered,
-      name: 'chm-desk',
-      status,
-      cwd,
-    })
-
-    test('re-prompts the old session in this task’s checkout', () => {
-      const own = '/home/duyet/.herdr/worktrees/chmonitor/desk-local-prod'
-      expect(managerToPrompt([legacy(own)], [], migrated)).toBe('chm-desk')
-    })
-
-    test('never prompts the old session sitting in another job’s checkout', () => {
-      const other = '/home/duyet/.herdr/worktrees/chmonitor/desk-local-babysit'
-      expect(managerToPrompt([legacy(other)], [], migrated)).toBeNull()
-      expect(
-        managerToPrompt([legacy(other, 'working')], [], migrated),
-      ).toBeNull()
-    })
-
-    test('prefers the new name when both are registered', () => {
-      const own = '/home/duyet/.herdr/worktrees/chmonitor/desk-local-prod'
-      expect(
-        managerToPrompt(
-          [legacy(own), { ...registered, name: migrated.agentName }],
-          [],
-          migrated,
-        ),
-      ).toBe(migrated.agentName)
-    })
+      managerToPrompt([{ ...running, name: 'chm-babysit' }], prod),
+    ).toBeUndefined()
   })
 })
 
+/** A rex that records what the desk asked of it. */
+class FakeHost implements Host {
+  started: StartAgent[] = []
+  prompted: Array<{ agent: Agent; line: string }> = []
+  constructor(
+    public state0: HostState,
+    public up = true,
+  ) {}
+  async ready() {
+    return this.up
+      ? ({ ok: true } as const)
+      : ({ ok: false, reason: 'rex is not running: no server' } as const)
+  }
+  async state() {
+    return this.state0
+  }
+  async startAgent(opts: StartAgent): Promise<Agent> {
+    this.started.push(opts)
+    return { name: opts.name, id: 'block:new', workspaceId: opts.workspaceId }
+  }
+  async prompt(agent: Agent, line: string) {
+    this.prompted.push({ agent, line })
+  }
+  async closeAgent() {}
+}
+
 describe('runTask', () => {
   // Everything a run reads off the host, so a test tick cannot pick up the
-  // developer's own Herdr, desk configs or Telegram token.
+  // developer's own desk configs or Telegram token.
   const HOST_ENV = [
     'HERDR_PLUGIN_STATE_DIR',
     'HERDR_PLUGIN_CONFIG_DIR',
-    'HERDR_BIN_PATH',
-    'HERDR_SOCKET_PATH',
+    'HERDR_DESK_WORKTREE_ROOT',
     'HERDR_DESK_TELEGRAM_TOKEN',
     'HERDR_DESK_TELEGRAM_CHAT_ID',
   ] as const
@@ -410,64 +376,41 @@ describe('runTask', () => {
   const FAULT = 'agent_name_taken: agent name chm-babysit is already used'
 
   /**
-   * A one-task desk on a temp repo, and a Herdr that answers.
-   *
-   * The fake binary is a shell script rather than a stub of `herdrCall`, so this
-   * drives the real path: the project Space is found in `workspace list`, the
-   * manager is promptable in `agent list`, and `agent prompt` is accepted. No
-   * Telegram token exists anywhere, so `announce` gets as far as its decision
-   * and never reaches the network.
-   *
-   * `herdrDown` leaves the socket missing, which is the precondition-skip path.
+   * A one-task desk on a temp git repo whose origin/HEAD is main, so a manager
+   * worktree can really be opened. No Telegram token exists anywhere, so
+   * `announce` gets as far as its decision and never reaches the network.
    */
-  function desk(herdrDown = false, legacy = false): string {
-    const state = tempDir('herdr-desk-run-')
+  async function desk(): Promise<string> {
     const repo = tempDir('herdr-desk-repo-')
-    process.env.HERDR_PLUGIN_STATE_DIR = state
+    process.env.HERDR_PLUGIN_STATE_DIR = tempDir('herdr-desk-run-')
     process.env.HERDR_PLUGIN_CONFIG_DIR = tempDir('herdr-desk-config-')
+    process.env.HERDR_DESK_WORKTREE_ROOT = tempDir('herdr-desk-wt-')
     delete process.env.HERDR_DESK_TELEGRAM_TOKEN
     delete process.env.HERDR_DESK_TELEGRAM_CHAT_ID
-
     writeFileSync(
       join(repo, '.herdr-desk.json'),
       `${JSON.stringify({
         name: 'chmonitor',
+        agent: { ladder: ['claude'], permission: 'yolo' },
         tasks: [
-          {
-            id: TASK_ID,
-            schedule: '0 7 * * *',
-            ...(legacy ? {} : { agentName: 'chm-babysit' }),
-          },
+          { id: TASK_ID, schedule: '0 7 * * *', agentName: 'chm-babysit' },
         ],
       })}\n`,
     )
-
-    const bin = join(state, 'herdr')
-    // An upgraded desk: the finished manager is still registered under the
-    // name every task used to share, in this task's own checkout.
-    const agents = legacy
-      ? '{"name":"chmonitor-desk","status":"done","pane_id":"p1","workspace_id":"wMgr","cwd":"/w/desk-local-babysit"}'
-      : '{"name":"chm-babysit","status":"working"}'
-    writeFileSync(
-      bin,
-      `#!/bin/sh
-case "$1 $2" in
-  "workspace list") echo '{"result":{"workspaces":[{"workspace_id":"wProj","cwd":"${repo}"}]}}' ;;
-  "agent list") echo '{"result":{"agents":[${agents}]}}' ;;
-  "agent prompt") printf '%s\n%s' "$3" "$4" > "${state}/prompted" ;;
-  *) echo '{}' ;;
-esac
-`,
-    )
-    chmodSync(bin, 0o755)
-    process.env.HERDR_BIN_PATH = bin
-    const socket = join(state, 'herdr.sock')
-    if (herdrDown) process.env.HERDR_SOCKET_PATH = join(state, 'gone.sock')
-    else {
-      writeFileSync(socket, '')
-      process.env.HERDR_SOCKET_PATH = socket
-    }
+    await $`git init -q -b main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init && git update-ref refs/remotes/origin/main HEAD && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main`
+      .cwd(repo)
+      .quiet()
     return repo
+  }
+
+  const open = (repo: string): HostState['workspaces'] => [
+    { id: 'session:home', label: 'home', roots: ['/home/u'] },
+    { id: 'session:proj', label: 'chmonitor-work', roots: [repo] },
+  ]
+  const manager: Agent = {
+    name: 'chm-babysit',
+    id: 'block:m',
+    workspaceId: 'session:elsewhere',
   }
 
   afterEach(() => {
@@ -479,35 +422,100 @@ esac
       rmSync(dir, { recursive: true, force: true })
   })
 
+  test('a running manager is prompted with a file to read, and nothing starts', async () => {
+    const repo = await desk()
+    const host = new FakeHost({ workspaces: open(repo), agents: [manager] })
+    expect((await runTask({ repo, host })).prompted).toBe(true)
+    expect(host.started).toEqual([])
+    expect(host.prompted).toHaveLength(1)
+    expect(host.prompted[0]?.agent).toBe(manager)
+    // One line is typed; the prompt itself is in the run dir.
+    const file = /^Read (\S+) and follow it\.$/.exec(
+      host.prompted[0]?.line ?? '',
+    )?.[1]
+    expect(file).toContain(join(repo, '.herdr-desk', 'runs', 'local-babysit'))
+    expect(readFileSync(file as string, 'utf8')).toContain('chm-babysit')
+  })
+
+  test('with no manager running, one starts in its own worktree in the repo session', async () => {
+    const repo = await desk()
+    const host = new FakeHost({ workspaces: open(repo), agents: [] })
+    expect((await runTask({ repo, host })).spawned).toBe(true)
+    expect(host.prompted).toEqual([])
+    expect(host.started).toHaveLength(1)
+    const start = host.started[0] as StartAgent
+    expect(start.workspaceId).toBe('session:proj')
+    expect(start.name).toBe('chm-babysit')
+    expect(start.cwd).toBe(
+      join(
+        process.env.HERDR_DESK_WORKTREE_ROOT as string,
+        repo.split('/').pop() as string,
+        'desk-local-babysit',
+      ),
+    )
+    // The checkout is real, on the manager's stable branch.
+    const branch = await $`git branch --show-current`.cwd(start.cwd).text()
+    expect(branch.trim()).toBe('desk/local-babysit')
+    // The first prompt rides on the launch.
+    expect(start.argv[0]).toBe('claude')
+    expect(start.argv.at(-1)).toMatch(/^Read \S+ and follow it\.$/)
+  })
+
+  test('the next fire reuses that worktree instead of stacking another', async () => {
+    const repo = await desk()
+    const first = new FakeHost({ workspaces: open(repo), agents: [] })
+    await runTask({ repo, host: first })
+    const again = new FakeHost({ workspaces: open(repo), agents: [] })
+    await runTask({ repo, host: again })
+    expect(again.started[0]?.cwd).toBe(first.started[0]?.cwd)
+  })
+
+  test('a repo no rex session has open is skipped, and nothing starts', async () => {
+    const repo = await desk()
+    const host = new FakeHost({
+      workspaces: [{ id: 'session:home', label: 'home', roots: ['/home/u'] }],
+      agents: [],
+    })
+    const result = await runTask({ repo, host })
+    expect(result.skipped).toContain('no open rex session')
+    expect(host.started).toEqual([])
+    expect(host.prompted).toEqual([])
+  })
+
   test('a run that reached its manager forgets the faults it had', async () => {
     // The dedupe must not outlive the fault it was written for. Without this
     // clear, a job that failed, recovered, and failed again the same way is
-    // treated as repeating a fault that is already fixed — and the second
+    // treated as repeating a fault that is already fixed, and the second
     // outage is silent.
-    const repo = desk()
+    const repo = await desk()
     recordAnnounced(repo, TASK_ID, FAULT)
     expect(shouldAnnounce(repo, TASK_ID, FAULT)).toBe(false)
 
-    expect((await runTask({ repo })).prompted).toBe(true)
+    const host = new FakeHost({ workspaces: open(repo), agents: [manager] })
+    expect((await runTask({ repo, host })).prompted).toBe(true)
     expect(shouldAnnounce(repo, TASK_ID, FAULT)).toBe(true)
   })
 
   test('a job that never started keeps its faults held back', async () => {
-    // Herdr being down is not recovery. Clearing on anything short of reaching
+    // rex being down is not recovery. Clearing on anything short of reaching
     // the manager would hand every standing fault on the machine back its first
-    // notice on every tick — the exact repetition this dedupe exists to stop.
-    const repo = desk(true)
+    // notice on every tick.
+    const repo = await desk()
     recordAnnounced(repo, TASK_ID, FAULT)
 
-    expect((await runTask({ repo })).skipped).toContain('socket')
+    const host = new FakeHost({ workspaces: open(repo), agents: [] }, false)
+    expect((await runTask({ repo, host })).skipped).toContain(
+      'rex is not running',
+    )
     expect(shouldAnnounce(repo, TASK_ID, FAULT)).toBe(false)
+    expect(host.started).toEqual([])
   })
 
   const lockOf = (repo: string) =>
     join(repo, '.herdr-desk', 'runs', 'local-babysit', 'spawn.lock')
 
   test('a second fire while one holds the claim does not prompt again', async () => {
-    const repo = desk()
+    const repo = await desk()
     mkdirSync(join(repo, '.herdr-desk', 'runs', 'local-babysit'), {
       recursive: true,
     })
@@ -515,31 +523,80 @@ esac
       lockOf(repo),
       JSON.stringify({ pid: process.pid, at: Date.now() }),
     )
-    const result = await runTask({ repo })
+    const host = new FakeHost({ workspaces: open(repo), agents: [manager] })
+    const result = await runTask({ repo, host })
     expect(result.prompted).toBeUndefined()
     expect(result.skipped).toContain('already prompting or spawning')
+    expect(host.prompted).toEqual([])
     // The holder's lock is not ours to remove.
     expect(readFileSync(lockOf(repo), 'utf8')).toContain(`${process.pid}`)
   })
 
-  test('an upgraded desk re-prompts its old session, and tells it its real name', async () => {
-    const repo = desk(false, true)
-    expect((await runTask({ repo })).prompted).toBe(true)
-    const state = process.env.HERDR_PLUGIN_STATE_DIR as string
-    const [name, ...prompt] = readFileSync(
-      join(state, 'prompted'),
-      'utf8',
-    ).split('\n')
-    expect(name).toBe('chmonitor-desk')
-    // Children report to this name; the new default would reach nobody.
-    expect(prompt.join('\n')).toContain('Your Herdr name: chmonitor-desk\n')
+  test('a finished fire releases its claim so the next one can run', async () => {
+    const repo = await desk()
+    const host = new FakeHost({ workspaces: open(repo), agents: [manager] })
+    expect((await runTask({ repo, host })).prompted).toBe(true)
+    expect(() => statSync(lockOf(repo))).toThrow()
+    expect((await runTask({ repo, host })).prompted).toBe(true)
+  })
+})
+
+describe('startChildAgent', () => {
+  const temps: string[] = []
+  afterEach(() => {
+    for (const dir of temps.splice(0))
+      rmSync(dir, { recursive: true, force: true })
+  })
+  function repoWithDesk(): string {
+    const repo = mkdtempSync(join(tmpdir(), 'herdr-desk-child-'))
+    temps.push(repo)
+    writeFileSync(
+      join(repo, '.herdr-desk.json'),
+      JSON.stringify({ name: 'chmonitor', agent: { ladder: ['codex'] } }),
+    )
+    return repo
+  }
+  const task: TaskConfig = {
+    ...base,
+    agent: { ladder: ['codex'], permission: 'yolo' },
+  }
+
+  test('a child already on the item is re-prompted, not started twice', async () => {
+    const repo = repoWithDesk()
+    const child: Agent = { name: 'hd-pr-7', id: 'b1', workspaceId: 's' }
+    const host = new FakeHost({ workspaces: [], agents: [child] })
+    const how = await startChildAgent({
+      repo,
+      task,
+      name: 'hd-pr-7',
+      cwd: '/wt/pr-7',
+      promptPath: '/runs/pr-7.md',
+      host,
+    })
+    expect(how).toBe('prompted')
+    expect(host.started).toEqual([])
+    expect(host.prompted[0]?.line).toBe('Read /runs/pr-7.md and follow it.')
   })
 
-  test('a finished fire releases its claim so the next one can run', async () => {
-    const repo = desk()
-    expect((await runTask({ repo })).prompted).toBe(true)
-    expect(() => statSync(lockOf(repo))).toThrow()
-    expect((await runTask({ repo })).prompted).toBe(true)
+  test("a new child starts with the job's agent, in the repo's session and its worktree", async () => {
+    const repo = repoWithDesk()
+    const host = new FakeHost({
+      workspaces: [{ id: 'session:proj', label: 'x', roots: [repo] }],
+      agents: [],
+    })
+    await startChildAgent({
+      repo,
+      task,
+      name: 'hd-pr-7',
+      cwd: '/wt/pr-7',
+      promptPath: '/runs/pr-7.md',
+      host,
+    })
+    const start = host.started[0] as StartAgent
+    expect(start.workspaceId).toBe('session:proj')
+    expect(start.cwd).toBe('/wt/pr-7')
+    expect(start.argv[0]).toBe('codex')
+    expect(start.argv.at(-1)).toBe('Read /runs/pr-7.md and follow it.')
   })
 })
 

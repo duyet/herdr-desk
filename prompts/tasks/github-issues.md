@@ -33,30 +33,26 @@ Do not put secrets in these files.
 4. Dispatch at most **{{maxChildren}}** autonomous or audit items.
    One issue (or one tightly related PR) per worktree. Skip anything
    already in-flight this week.
-5. Spawn with Herdr (you stay here). Parent is the **open project
-   Space** (`{{workspaceId}}`). Nested
-   worktree child, never a sibling Space:
+5. Spawn with the desk (you stay here). Each child is its own worktree, with
+   its agent in the repo's open rex session:
 
 ```
-{{deskBin}} child {{taskId}} <short> --workspace "{{workspaceId}}" --repo "{{repo}}"
-herdr agent start <name> --kind {{kind}} --pane <pane>
-herdr agent prompt <name> <child prompt>
+{{deskBin}} child {{taskId}} <short> --repo "{{repo}}" --start <name> --prompt <child prompt file>
 ```
 
    The same `child` command re-attaches a branch that already exists and
    creates it from the default branch otherwise.
-   Check `herdr worktree list` and `herdr agent list` first: a child
+   Check `git worktree list` and `{{deskBin}} agents` first: a child
    already working the same issue gets re-prompted, not duplicated.
 
 6. Fill workers + summary (counts, spawned, skipped + why).
 7. Stay up. Watch children. Pull `main` when a PR merges. Tell remaining
    children to rebase. **Do not close** workspaces you still need. Once a
    child's PR has merged and nothing remains for it, close its worktree
-   with `herdr worktree remove --workspace <id>` — that reclaims both the
-   checkout and the Herdr Space — then delete the merged branch with
-   `git branch -d <branch>`. Plain `git worktree remove <path>` leaves a
-   Space behind in Herdr, so do not use it. Worktrees are disk, and a desk
-   that leaks one per run stops being navigable within a week.
+   with `{{deskBin}} close <name>` and `git worktree remove <path>` — the
+   terminal first, then the checkout — then delete the merged branch with
+   `git branch -d <branch>`. Worktrees are disk, and a desk that leaks one
+   per run stops being navigable within a week.
 8. **When the run is done** (children settled, or you are not
    starting more), write `changes.md` — the human-facing delta:
 

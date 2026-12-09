@@ -14,14 +14,11 @@ import {
   formatCleanup,
   type PrInfo,
   type Probe,
-  parseWorktrees,
   planCleanup,
-  planWorkspaces,
   realProbe,
-  reclaimOrphanWorkspaces,
 } from './cleanup'
 import type { TaskConfig } from './config'
-import type { ListedAgent, ListedWorkspace } from './herdr'
+import type { Agent } from './host'
 import { childBranch } from './run'
 
 const NOW = new Date('2026-09-30T12:00:00')
@@ -37,6 +34,11 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
+/** A running agent the desk started, `cwd` being where its program runs. */
+function agent(cwd: string, name = 'a'): Agent {
+  return { name, id: `id-${name}`, workspaceId: 'w1', cwd }
+}
+
 function task(id = 'local:babysit'): TaskConfig {
   return {
     id,
@@ -48,11 +50,10 @@ function task(id = 'local:babysit'): TaskConfig {
   } as TaskConfig
 }
 
-function runDir(repo: string, day: string, spawn?: object): string {
+function runDir(repo: string, day: string): string {
   const dir = join(repo, '.herdr-desk/runs/local-babysit', day)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'report.md'), 'x')
-  if (spawn) writeFileSync(join(dir, 'spawn.json'), JSON.stringify(spawn))
   return dir
 }
 
@@ -64,7 +65,6 @@ const noProbe: Probe = {
   headOnRemote: async () => true,
   headWithin: async () => true,
   agents: async () => [],
-  workspaces: async () => [],
 }
 
 function desk(repo: string): CleanupDesk[] {
@@ -198,7 +198,7 @@ describe('worktrees', () => {
     expect(await listed(p)).toEqual([])
   })
 
-  test('locked, live-agent and non-desk worktrees are never listed', async () => {
+  test('locked and non-desk worktrees are never listed', async () => {
     const merged = pr({ state: 'MERGED' })
     const locked = probe({
       pr: merged,
@@ -208,23 +208,6 @@ describe('worktrees', () => {
       ],
     })
     expect(await listed(locked)).toEqual([])
-
-    const live = probe({
-      pr: merged,
-      agents: async () => [{ name: 'a', cwd: '/r/w', status: 'idle' }],
-    })
-    // The cwd must exist for an agent to count as live.
-    const here = tmp()
-    const liveHere = probe({
-      pr: merged,
-      worktrees: async () => [
-        { path: '/r', branch: 'main', locked: false, main: true },
-        wt(here, 'desk/a'),
-      ],
-      agents: async () => [{ name: 'a', cwd: here, status: 'working' }],
-    })
-    expect(await listed(liveHere)).toEqual([])
-    expect(await listed(live)).toEqual(['/r/w'])
 
     const feature = probe({
       pr: merged,
@@ -236,51 +219,38 @@ describe('worktrees', () => {
     expect(await listed(feature)).toEqual([])
   })
 
-  test('parses git worktree --porcelain', () => {
-    const out = parseWorktrees(
-      [
-        'worktree /r',
-        'HEAD aaa',
-        'branch refs/heads/main',
-        '',
-        'worktree /r/w',
-        'HEAD bbb',
-        'branch refs/heads/desk/x',
-        'locked why',
-        '',
-        'worktree /r/d',
-        'HEAD ccc',
-        'detached',
-        'prunable gitdir file points to non-existent location',
-        '',
-      ].join('\n'),
+  test('a worktree with a running agent in it is kept, with the reason', async () => {
+    const merged = pr({ state: 'MERGED' })
+    const running = probe({
+      pr: merged,
+      agents: async () => [agent('/r/w/src')],
+    })
+    const plan = await planCleanup([{ repo: '/r', tasks: [] }], running, NOW)
+    expect(plan.items).toEqual([])
+    expect(plan.kept).toContainEqual({
+      what: '/r/w',
+      why: 'agent still running',
+    })
+    // The same worktree goes once the agent is elsewhere.
+    const elsewhere = probe({
+      pr: merged,
+      agents: async () => [agent('/r/w-sibling')],
+    })
+    expect(await listed(elsewhere)).toEqual(['/r/w'])
+  })
+
+  test('when the host cannot be asked, nothing is removed and it says so', async () => {
+    const plan = await planCleanup(
+      [{ repo: '/r', tasks: [] }],
+      probe({ pr: pr({ state: 'MERGED' }), agents: async () => null }),
+      NOW,
     )
-    expect(out).toEqual([
-      {
-        path: '/r',
-        branch: 'main',
-        head: 'aaa',
-        locked: false,
-        prunable: false,
-        main: true,
-      },
-      {
-        path: '/r/w',
-        branch: 'desk/x',
-        head: 'bbb',
-        locked: true,
-        prunable: false,
-        main: false,
-      },
-      {
-        path: '/r/d',
-        branch: undefined,
-        head: 'ccc',
-        locked: false,
-        prunable: true,
-        main: false,
-      },
-    ])
+    expect(plan.items).toEqual([])
+    expect(plan.kept).toContainEqual({
+      what: '/r/w',
+      why: 'agents unavailable',
+    })
+    expect(plan.unavailable).toHaveLength(1)
   })
 })
 
@@ -549,44 +519,10 @@ describe('child worktrees on disk', () => {
     mkdirSync(join(wt, 'src'))
     const p: Probe = {
       ...probe({ [child]: 'MERGED' }),
-      agents: async () => [
-        { name: 'kid', status: 'working', paneId: 'p1', cwd: join(wt, 'src') },
-      ],
+      agents: async () => [agent(join(wt, 'src'), 'kid')],
     }
     const plan = await planCleanup(desks(repo), p, NOW)
     expect(plan.items).toEqual([])
-  })
-
-  test('a done pane in a removed child closes before the worktree goes', async () => {
-    const { repo, wt } = setup()
-    const p: Probe = {
-      ...probe({ [child]: 'MERGED' }),
-      agents: async () => [
-        { name: 'kid', status: 'done', paneId: 'p1', cwd: wt },
-        { name: 'other', status: 'done', paneId: 'p2', cwd: `${wt}-sibling` },
-      ],
-    }
-    const plan = await planCleanup(desks(repo), p, NOW)
-    const panes = plan.items.filter((i) => i.kind === 'pane')
-    expect(panes).toEqual([
-      expect.objectContaining({ kind: 'pane', paneId: 'p1', agent: 'kid' }),
-    ])
-  })
-
-  test('a done pane whose child directory was deleted closes; a working one stays', async () => {
-    const { repo, wt } = setup()
-    rmSync(wt, { recursive: true, force: true })
-    const p: Probe = {
-      ...probe({ [child]: 'OPEN' }),
-      agents: async () => [
-        { name: 'kid', status: 'done', paneId: 'p1', cwd: wt },
-        { name: 'busy', status: 'working', paneId: 'p2', cwd: wt },
-      ],
-    }
-    const plan = await planCleanup(desks(repo), p, NOW)
-    expect(plan.items).toEqual([
-      expect.objectContaining({ kind: 'pane', paneId: 'p1' }),
-    ])
   })
 
   test('a deleted child directory is pruned, then its merged branch goes', async () => {
@@ -630,139 +566,5 @@ describe('claim locks', () => {
     )
     const plan = await planCleanup(desk(repo), noProbe, new Date())
     expect(plan.items).toEqual([])
-  })
-})
-
-describe('panes', () => {
-  const spawn = {
-    agent: 'x-desk',
-    paneId: 'p1',
-    startedAt: '2026-09-01T07:00:00Z',
-  }
-
-  test('a done agent from an old run is listed', async () => {
-    const repo = tmp()
-    runDir(repo, '2026-09-01', spawn)
-    const p = {
-      ...noProbe,
-      agents: async () => [
-        { name: 'x-desk', paneId: 'p1', status: 'done', cwd: undefined },
-      ],
-    }
-    const plan = await planCleanup(desk(repo), p, NOW)
-    expect(plan.items.filter((i) => i.kind === 'pane')).toHaveLength(1)
-  })
-
-  test('a live agent, a recent run, or another pane is never listed', async () => {
-    const repo = tmp()
-    runDir(repo, '2026-09-01', spawn)
-    const agentsOf = (a: ListedAgent[]): Probe => ({
-      ...noProbe,
-      agents: async () => a,
-    })
-    for (const agents of [
-      [{ name: 'x-desk', paneId: 'p1', status: 'idle' }],
-      [{ name: 'x-desk', paneId: 'p2', status: 'done' }],
-      [],
-    ]) {
-      const plan = await planCleanup(desk(repo), agentsOf(agents), NOW)
-      expect(plan.items.filter((i) => i.kind === 'pane')).toEqual([])
-    }
-    const recent = tmp()
-    runDir(recent, '2026-09-29', {
-      ...spawn,
-      startedAt: '2026-09-29T07:00:00Z',
-    })
-    const plan = await planCleanup(
-      desk(recent),
-      agentsOf([{ name: 'x-desk', paneId: 'p1', status: 'done' }]),
-      NOW,
-    )
-    expect(plan.items).toEqual([])
-  })
-
-  test('when Herdr cannot be asked, no pane is listed and it says so', async () => {
-    const repo = tmp()
-    runDir(repo, '2026-09-01', spawn)
-    const plan = await planCleanup(
-      desk(repo),
-      { ...noProbe, agents: async () => null },
-      NOW,
-    )
-    expect(plan.items.filter((i) => i.kind === 'pane')).toEqual([])
-    expect(plan.unavailable).toHaveLength(1)
-  })
-})
-
-describe('orphan lane workspaces', () => {
-  const repo = '/home/x/project/anyrouter'
-  const ws = (over: Partial<ListedWorkspace>): ListedWorkspace => ({
-    workspaceId: 'w1',
-    label: 'anyrouter local:collect',
-    paneCount: 0,
-    ...over,
-  })
-  const probeWith = (list: ListedWorkspace[] | null): Probe => ({
-    ...noProbe,
-    workspaces: async () => list,
-  })
-  const d = [{ repo, tasks: [task()] }]
-
-  test('plans only the empty lane workspace', async () => {
-    const plan = await planCleanup(
-      d,
-      probeWith([
-        ws({ workspaceId: 'empty' }),
-        ws({ workspaceId: 'live', paneCount: 1 }),
-        ws({ workspaceId: 'foreign', label: 'notes', paneCount: 0 }),
-      ]),
-      NOW,
-    )
-    const items = plan.items.filter((i) => i.kind === 'workspace')
-    expect(items).toHaveLength(1)
-    expect(items[0]).toMatchObject({ workspaceId: 'empty' })
-  })
-
-  test('never lists a workspace with a pane, an unknown pane count, or another repo', async () => {
-    const r = await planWorkspaces(
-      d,
-      probeWith([
-        ws({ workspaceId: 'a', paneCount: 2 }),
-        ws({ workspaceId: 'b', paneCount: undefined }),
-        ws({ workspaceId: 'c', label: 'chmonitor local:collect' }),
-        ws({ workspaceId: 'e', label: 'anyrouter fix-thing' }),
-      ]),
-    )
-    expect(r.items).toEqual([])
-  })
-
-  test('keeps a lane whose worktree is still live', async () => {
-    const wt = '/home/x/.herdr/worktrees/anyrouter/desk-local-collect'
-    const probe = {
-      ...probeWith([ws({ checkoutPath: wt })]),
-      worktrees: async () => [{ path: wt, locked: false, main: false }],
-    }
-    expect((await planWorkspaces(d, probe, () => false)).items).toEqual([])
-    expect(
-      (
-        await planWorkspaces(
-          d,
-          probeWith([ws({ checkoutPath: wt })]),
-          () => true,
-        )
-      ).items,
-    ).toEqual([])
-  })
-
-  test('an unreadable Herdr plans nothing and says so', async () => {
-    const r = await planWorkspaces(d, probeWith(null))
-    expect(r).toEqual({ items: [], unavailable: true })
-  })
-
-  test('reclaim with nothing orphaned closes nothing', async () => {
-    expect(await reclaimOrphanWorkspaces(d, probeWith([]))).toEqual({
-      removed: [],
-      failed: [],
-    })
   })
 })

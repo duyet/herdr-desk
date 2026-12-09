@@ -2,9 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ListedAgent } from './herdr'
+import type { WorktreeEntry } from './worktree'
 import {
-  hasLiveAgentIn,
   isStaleCheckoutError,
   refreshStaleManagerWorktree,
   staleCheckoutForTask,
@@ -15,28 +14,38 @@ const taskId = 'local:model-hunt'
 const branch = 'desk/local-model-hunt'
 const dir = 'desk-local-model-hunt'
 
-function list(worktrees: unknown[], repoName = 'anyrouter') {
-  return { result: { source: { repo_name: repoName }, worktrees } }
-}
+const repo = '/repo/anyrouter'
+const entry = (path: string, branch?: string): WorktreeEntry => ({
+  path,
+  branch,
+  locked: false,
+  main: false,
+})
+const main = { ...entry(repo, 'main'), main: true }
 
 describe('isStaleCheckoutError', () => {
-  test('recognises the spawn failures a stale checkout causes', () => {
+  test('recognises the git failures a stale checkout causes', () => {
     expect(
       isStaleCheckoutError(
-        new Error(`worktree create failed: '${dir}' already exists`),
+        new Error(
+          `git worktree add failed: fatal: '/wt/${dir}' already exists`,
+        ),
       ),
     ).toBe(true)
-    expect(isStaleCheckoutError(new Error('code worktree_create_failed'))).toBe(
-      true,
-    )
-    expect(isStaleCheckoutError(new Error('code linked_worktree_source'))).toBe(
-      true,
-    )
-    expect(isStaleCheckoutError(new Error('agent_name_taken'))).toBe(true)
+    expect(
+      isStaleCheckoutError(
+        new Error(`fatal: '${branch}' is already checked out at '/old'`),
+      ),
+    ).toBe(true)
+    expect(
+      isStaleCheckoutError(
+        new Error(`fatal: '${branch}' is already used by worktree at '/old'`),
+      ),
+    ).toBe(true)
   })
 
   test('leaves unrelated failures alone so they still surface', () => {
-    expect(isStaleCheckoutError(new Error('herdr socket missing'))).toBe(false)
+    expect(isStaleCheckoutError(new Error('rex is not running'))).toBe(false)
     expect(
       isStaleCheckoutError(new Error('invalid reference: origin/main')),
     ).toBe(false)
@@ -51,40 +60,34 @@ describe('taskSlug', () => {
 })
 
 describe('staleCheckoutForTask', () => {
-  test('finds the branch even when the checkout is detached', () => {
+  test('finds the checkout on the task branch', () => {
     const found = staleCheckoutForTask(
-      list([
-        { branch: 'main', path: '/repo' },
-        { branch, path: `/wt/anyrouter/${dir}`, open_workspace_id: 'w42' },
-      ]),
+      [main, entry(`/wt/anyrouter/${dir}`, branch)],
+      repo,
       taskId,
     )
-    expect(found).toEqual({
-      path: `/wt/anyrouter/${dir}`,
-      branch,
-      workspaceId: 'w42',
-    })
+    expect(found).toEqual({ path: `/wt/anyrouter/${dir}`, branch })
   })
 
   test('finds a detached checkout by directory name', () => {
     const found = staleCheckoutForTask(
-      list([{ branch: 'HEAD', path: `/wt/anyrouter/${dir}` }]),
+      [main, entry(`/wt/anyrouter/${dir}`)],
+      repo,
       taskId,
     )
     expect(found?.path).toBe(`/wt/anyrouter/${dir}`)
-    expect(found?.workspaceId).toBeUndefined()
   })
 
-  test('ignores another task’s checkout', () => {
+  test('ignores another task’s checkout and the repo itself', () => {
     expect(
       staleCheckoutForTask(
-        list([
-          {
-            branch: 'desk/local-self-heal',
-            path: '/wt/anyrouter/desk-local-self-heal',
-          },
-        ]),
+        [
+          main,
+          entry('/wt/anyrouter/desk-local-self-heal', 'desk/local-self-heal'),
+        ],
+        repo,
         taskId,
+        '/nonexistent-root',
       ),
     ).toBeUndefined()
   })
@@ -94,31 +97,11 @@ describe('staleCheckoutForTask', () => {
     try {
       const leftover = join(root, 'anyrouter', dir)
       mkdirSync(leftover, { recursive: true })
-      const found = staleCheckoutForTask(list([]), taskId, root)
+      const found = staleCheckoutForTask([main], repo, taskId, root)
       expect(found).toEqual({ path: leftover, branch })
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
-  })
-})
-
-describe('hasLiveAgentIn', () => {
-  const path = '/wt/anyrouter/desk-local-model-hunt'
-  const agent = (cwd: string, status: string): ListedAgent => ({
-    name: 'anyrouter-models',
-    cwd,
-    status,
-  })
-
-  test('a working or idle agent inside the checkout blocks a refresh', () => {
-    expect(hasLiveAgentIn([agent(path, 'working')], path)).toBe(true)
-    expect(hasLiveAgentIn([agent(`${path}/sub`, 'idle')], path)).toBe(true)
-  })
-
-  test('a finished agent or one outside the checkout does not', () => {
-    expect(hasLiveAgentIn([agent(path, 'done')], path)).toBe(false)
-    expect(hasLiveAgentIn([agent('/repo', 'working')], path)).toBe(false)
-    expect(hasLiveAgentIn([{ name: 'x' }], path)).toBe(false)
   })
 })
 
@@ -150,8 +133,6 @@ describe('refreshStaleManagerWorktree', () => {
     return { root, origin, repo, hit: { path: wt, branch } }
   }
 
-  const noHerdr = async () => null
-
   test('backs up unpushed work against the repo base ref before removing it', async () => {
     const { root, origin, repo, hit } = masterRepo()
     try {
@@ -159,7 +140,6 @@ describe('refreshStaleManagerWorktree', () => {
         repo,
         hit,
         'origin/master',
-        noHerdr,
       )
       expect(notes.some((n) => n.startsWith('backed up backup/'))).toBe(true)
       expect(git(origin, 'branch', '--list', 'backup/*')).toContain('backup/')
@@ -172,7 +152,7 @@ describe('refreshStaleManagerWorktree', () => {
     const { root, repo, hit } = masterRepo()
     try {
       await expect(
-        refreshStaleManagerWorktree(repo, hit, 'origin/main', noHerdr),
+        refreshStaleManagerWorktree(repo, hit, 'origin/main'),
       ).rejects.toThrow(/unpushed commits/)
       expect(git(repo, 'branch', '--list', branch)).toContain(branch)
     } finally {

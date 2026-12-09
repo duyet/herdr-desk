@@ -113,10 +113,10 @@ describe('one fold, two consumers', () => {
     const repo = tmp('repo')
     write(join(repo, '.herdr-desk.json'), {
       name: 'acme',
-      agent: { ladder: ['grok'] },
+      agent: { ladder: ['opencode'] },
     })
 
-    expect(runLadder(repo)).toEqual(['grok'])
+    expect(runLadder(repo)).toEqual(['opencode'])
   })
 
   test('a repo overriding one subfield still inherits the global ladder', () => {
@@ -143,31 +143,31 @@ describe('one fold, two consumers', () => {
     write(join(group, '.herdr-desk.json'), {
       name: 'team',
       group: true,
-      agent: { ladder: ['claude', 'grok'] },
+      agent: { ladder: ['claude', 'opencode'] },
     })
     write(join(repo, '.herdr-desk.json'), { name: 'acme' })
 
-    expect(runLadder(repo)).toEqual(['claude', 'grok'])
+    expect(runLadder(repo)).toEqual(['claude', 'opencode'])
   })
 
   test('legacy `kind` in a repo still pins the ladder, beating global', () => {
     useGlobalConfig({ agent: { ladder: ['codex'] } })
     const repo = tmp('repo')
-    write(join(repo, '.herdr-desk.json'), { name: 'acme', kind: 'grok' })
+    write(join(repo, '.herdr-desk.json'), { name: 'acme', kind: 'opencode' })
 
-    expect(runLadder(repo)).toEqual(['grok'])
+    expect(runLadder(repo)).toEqual(['opencode'])
   })
 
-  test('with no global config the built-in default is unchanged', () => {
-    // Why: every repo that never set `kind` was running grok. If 0.2 changed
-    // this default it would silently switch agents on upgrade.
+  test('with no global config the built-in default is an agent the desk can start', () => {
+    // Why: a default the desk cannot launch fails every fire of a repo that
+    // never set a ladder, and `validate` would not catch it.
     const dir = tmp('empty-global')
     savedConfigDir = process.env.HERDR_PLUGIN_CONFIG_DIR
     process.env.HERDR_PLUGIN_CONFIG_DIR = dir
     const repo = tmp('repo')
     write(join(repo, '.herdr-desk.json'), { name: 'acme' })
 
-    expect(runLadder(repo)).toEqual(['grok'])
+    expect(runLadder(repo)).toEqual(['claude'])
   })
 })
 
@@ -184,7 +184,7 @@ describe('notify rides the same fold', () => {
 
     const { config } = resolveConfig(repo)
     expect(config.name).toBe('acme')
-    expect(runLadder(repo)).toEqual(['grok'])
+    expect(runLadder(repo)).toEqual(['claude'])
   })
 
   test('provenance blames the task that set the field, not the global layer', () => {

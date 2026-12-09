@@ -50,8 +50,8 @@ writes. P2 adds a new data source. P3 is rendering on top of P0–P2.
   the two cannot disagree.
 - **Files:** `src/timeline.ts`, `src/timeline.test.ts`, `src/cli.ts`,
   `herdr-plugin.toml` (action `agenda`), `README.md`.
-- **Accept:** `bun test src/timeline.test.ts` passes; `herdr plugin action
-  invoke herdr-desk.agenda` prints today's remaining slots first and nothing
+- **Accept:** `bun test src/timeline.test.ts` passes; `bin/desk
+  agenda` prints today's remaining slots first and nothing
   already past.
 
 `timeline.ts` is the module design.md §18 already names; `timeline` and
@@ -82,7 +82,7 @@ writes. P2 adds a new data source. P3 is rendering on top of P0–P2.
   finished run dirs older than 14 days, stale panes the desk opened. Removes
   nothing.
 - **Data:** `git worktree list`, `gh pr view` state, run dirs under the state
-  dir, `herdr` pane list.
+  dir, `bin/desk agents`.
 - **Files:** new `src/cleanup.ts`, `src/cleanup.test.ts`, `src/cli.ts`.
 - **Accept:** test over a fake state dir lists the old dir and keeps the new
   one; a worktree with an open PR is never listed.

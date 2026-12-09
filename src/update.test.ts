@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startDaemon } from './daemon'
@@ -10,14 +10,18 @@ import {
   changelogLines,
   checkDue,
   checkForUpdate,
+  checkoutTag,
   compareVersions,
+  type GitRun,
   installedVersion,
   loadCheckState,
   loadLastCheck,
   maybeAutoUpdate,
-  parseSelfSource,
+  parseRemote,
   releaseUpdateLock,
+  type SelfSource,
   saveLastCheck,
+  selfSource,
   takeUpdateLock,
   type UpdateCheck,
   updateLockHeld,
@@ -36,7 +40,7 @@ afterEach(() => {
   else process.env.HERDR_PLUGIN_STATE_DIR = prevState
 })
 
-const github = { kind: 'github', owner: 'duyet', repo: 'herdr-desk' }
+const github = { owner: 'duyet', repo: 'herdr-desk', root: '/p' }
 
 function newer(over: Partial<UpdateCheck> = {}): UpdateCheck {
   return {
@@ -65,53 +69,137 @@ describe('compareVersions', () => {
     expect(() => compareVersions('latest', '0.1.6')).toThrow()
   })
 
-  test('the installed manifest has a parseable version', () => {
+  test('the installed package has a parseable version', () => {
     expect(() => compareVersions(installedVersion(), '0.0.0')).not.toThrow()
+  })
+
+  test('reads the version release-please bumps in package.json', () => {
+    const root = mkdtempSync(join(tmpdir(), 'desk-pkg-'))
+    writeFileSync(join(root, 'package.json'), '{"version":"1.2.3"}')
+    expect(installedVersion(root)).toBe('1.2.3')
+    writeFileSync(join(root, 'package.json'), '{}')
+    expect(() => installedVersion(root)).toThrow('no version')
+  })
+})
+
+/** A fake git: each answer is keyed by the first args, anything else fails. */
+function fakeGit(answers: Record<string, string | null>) {
+  const calls: string[][] = []
+  const run: GitRun = async (args) => {
+    calls.push(args)
+    const key = args[0] === 'remote' ? 'remote' : args.slice(0, 1).join(' ')
+    const out = answers[key]
+    return out === undefined || out === null
+      ? { ok: false, out: 'fatal' }
+      : { ok: true, out }
+  }
+  return { run, calls }
+}
+
+// A clean detached checkout of the real repo: the one state that may move.
+const clean = {
+  'rev-parse': '',
+  remote: 'git@github.com:duyet/herdr-desk.git',
+  'symbolic-ref': null,
+  status: '',
+}
+
+describe('parseRemote', () => {
+  test('reads owner and repo from https, ssh and scp urls', () => {
+    const want = { owner: 'duyet', repo: 'herdr-desk' }
+    expect(parseRemote('https://github.com/duyet/herdr-desk.git')).toEqual(want)
+    expect(parseRemote('https://github.com/duyet/herdr-desk')).toEqual(want)
+    expect(parseRemote('git@github.com:duyet/herdr-desk.git')).toEqual(want)
+    expect(parseRemote('ssh://git@github.com/duyet/herdr-desk.git')).toEqual(
+      want,
+    )
+  })
+
+  test('a non-github remote has no owner', () => {
+    expect(parseRemote('https://gitlab.com/duyet/herdr-desk.git')).toBeNull()
+  })
+})
+
+describe('selfSource', () => {
+  test('a clean detached checkout is updatable and names its repo', async () => {
+    const src = await selfSource('/p', fakeGit(clean).run)
+    expect(src).toEqual({ owner: 'duyet', repo: 'herdr-desk', root: '/p' })
+  })
+
+  test('a fork checkout follows its own origin', async () => {
+    const run = fakeGit({ ...clean, remote: 'https://github.com/me/desk.git' })
+    expect(await selfSource('/p', run.run)).toMatchObject({
+      owner: 'me',
+      repo: 'desk',
+    })
+  })
+
+  test('refuses a directory that is not a git checkout', async () => {
+    const src = await selfSource('/p', fakeGit({}).run)
+    expect(src.blocked).toContain('not a git checkout')
+  })
+
+  test('refuses a folder inside some other repo', async () => {
+    const src = await selfSource(
+      '/p',
+      fakeGit({ ...clean, 'rev-parse': 'x/' }).run,
+    )
+    expect(src.blocked).toContain('not a git checkout')
+  })
+
+  test('refuses a checkout on a branch', async () => {
+    const src = await selfSource(
+      '/p',
+      fakeGit({ ...clean, 'symbolic-ref': 'feat/x' }).run,
+    )
+    expect(src.blocked).toContain('feat/x')
+  })
+
+  test('refuses a dirty tree', async () => {
+    const src = await selfSource(
+      '/p',
+      fakeGit({ ...clean, status: ' M src/cli.ts' }).run,
+    )
+    expect(src.blocked).toContain('local changes')
+  })
+
+  test('refuses an origin that is not on github', async () => {
+    const src = await selfSource(
+      '/p',
+      fakeGit({ ...clean, remote: 'https://example.com/a/b.git' }).run,
+    )
+    expect(src.blocked).toContain('github')
+  })
+
+  test('a missing origin refuses instead of throwing', async () => {
+    const src = await selfSource('/p', fakeGit({ ...clean, remote: null }).run)
+    expect(src.blocked).toBeDefined()
   })
 })
 
 describe('checkForUpdate', () => {
-  const deps = (source = github as Parameters<typeof parseSelfSource>[0]) => ({
-    source: async () => source as typeof github,
+  const deps = (source: SelfSource = github) => ({
+    source: async () => source,
     latest: async () => 'v0.2.0',
     installed: () => '0.1.6',
     notes: async () => [{ tag: 'v0.2.0', body: '* **notify:** shorter texts' }],
   })
 
-  test('a local link is never applicable', async () => {
-    const r = await checkForUpdate(deps({ kind: 'local' }))
+  test('a blocked checkout is reported, not applied', async () => {
+    const r = await checkForUpdate(
+      deps({ ...github, blocked: 'on branch feat/x' }),
+    )
     expect(r.newer).toBe(true)
-    expect(r.blocked).toContain('local')
+    expect(r.blocked).toContain('feat/x')
   })
 
-  test('a pinned ref is never moved', async () => {
-    const r = await checkForUpdate(deps({ ...github, requestedRef: 'v0.1.6' }))
-    expect(r.blocked).toContain('pinned')
+  test('an updatable checkout has no block', async () => {
+    expect((await checkForUpdate(deps())).blocked).toBeUndefined()
   })
 
   test('attaches a compact changelog when a release is newer', async () => {
     const r = await checkForUpdate(deps())
     expect(r.changes).toEqual(['0.2.0 notify: shorter texts'])
-  })
-
-  test('parses its own entry from herdr plugin list', () => {
-    const src = parseSelfSource({
-      result: {
-        plugins: [
-          { plugin_id: 'other', source: { kind: 'github' } },
-          {
-            plugin_id: 'herdr-desk',
-            plugin_root: '/x',
-            source: { kind: 'github', owner: 'duyet', repo: 'herdr-desk' },
-          },
-        ],
-      },
-    })
-    expect(src).toEqual({
-      ...github,
-      requestedRef: undefined,
-      pluginRoot: '/x',
-    })
   })
 })
 
@@ -203,7 +291,7 @@ describe('maybeAutoUpdate', () => {
     const r = await maybeAutoUpdate({
       now,
       enabled: true,
-      check: async () => newer({ blocked: 'installed as local' }),
+      check: async () => newer({ blocked: 'on branch main' }),
       apply: async () => {
         applied = true
         return { ok: true }
@@ -309,7 +397,7 @@ describe('maybeAutoUpdate safety', () => {
       await maybeAutoUpdate({ now: nextDay, enabled: false, check, notify }),
     ).toBe('available')
     expect(sent).toHaveLength(1)
-    expect(sent[0]).toContain('herdr-desk upgrade')
+    expect(sent[0]).toContain('desk update')
   })
 
   test('a failed version is skipped later; a newer one still applies', async () => {
@@ -326,58 +414,65 @@ describe('maybeAutoUpdate safety', () => {
         apply,
       }),
     ).toBe('failed')
-    expect(loadCheckState()?.rolledBackTo).toBe('v0.1.6')
-    // The rollback pinned the install; that pin is ours, not the user's.
-    const pinned = { ...github, requestedRef: 'v0.1.6' }
-    const blocked = 'pinned to v0.1.6'
+    const later = new Date(nextDay.getTime() + 25 * 60 * 60 * 1000)
     expect(
       await maybeAutoUpdate({
         now: nextDay,
         enabled: true,
-        check: async () => newer({ source: pinned, blocked }),
+        check: async () => newer(),
         apply,
       }),
     ).toBe('skipped')
     expect(applies).toBe(1)
-    const later = new Date(nextDay.getTime() + 25 * 60 * 60 * 1000)
     expect(
       await maybeAutoUpdate({
         now: later,
         enabled: true,
-        check: async () => newer({ latest: 'v0.1.8', source: pinned, blocked }),
+        check: async () => newer({ latest: 'v0.1.8' }),
         apply: async () => ({ ok: true }),
       }),
     ).toBe('updated')
-    expect(loadCheckState()?.rolledBackTo).toBeUndefined()
+    expect(loadCheckState()?.failedVersion).toBeUndefined()
+  })
+})
+
+describe('checkoutTag', () => {
+  test('a forward move fetches tags, then detaches onto the tag', async () => {
+    const g = fakeGit({ fetch: '', checkout: '' })
+    await checkoutTag(github, 'v0.2.0', { fetch: true }, g.run)
+    expect(g.calls.map((c) => c[0])).toEqual(['fetch', 'checkout'])
+    expect(g.calls[1]).toContain('--detach')
+    expect(g.calls[1]).toContain('v0.2.0')
   })
 
-  test('a user pin still blocks', async () => {
-    const r = await maybeAutoUpdate({
-      now,
-      enabled: true,
-      check: async () =>
-        newer({
-          source: { ...github, requestedRef: 'v0.1.5' },
-          blocked: 'pinned to v0.1.5',
-        }),
-      apply: async () => ({ ok: true }),
-    })
-    expect(r).toBe('blocked')
+  test('a rollback does not need the network', async () => {
+    const g = fakeGit({ checkout: '' })
+    await checkoutTag(github, 'v0.1.6', { fetch: false }, g.run)
+    expect(g.calls.map((c) => c[0])).toEqual(['checkout'])
+  })
+
+  test('a failed git step throws with its message and stops', async () => {
+    const g = fakeGit({ checkout: '' })
+    await expect(
+      checkoutTag(github, 'v0.2.0', { fetch: true }, g.run),
+    ).rejects.toThrow('fetch')
+    expect(g.calls.map((c) => c[0])).toEqual(['fetch'])
   })
 })
 
 describe('applyUpdate', () => {
-  const src = { ...github, pluginRoot: '/p' }
-
   function fake(smoke: () => Promise<string>) {
-    const installs: (string | undefined)[] = []
+    const moves: { tag: string; fetch: boolean }[] = []
     return {
-      installs,
+      moves,
       deps: {
-        install: async (_s: unknown, ref?: string) => {
-          installs.push(ref)
+        checkout: async (
+          _s: unknown,
+          tag: string,
+          opts: { fetch: boolean },
+        ) => {
+          moves.push({ tag, fetch: opts.fetch })
         },
-        source: async () => src,
         smoke,
       },
     }
@@ -385,29 +480,53 @@ describe('applyUpdate', () => {
 
   test('keeps the new version when it boots and reports it', async () => {
     const f = fake(async () => '0.1.7')
-    expect(await applyUpdate(src, '0.1.6', 'v0.1.7', f.deps)).toEqual({
+    expect(await applyUpdate(github, '0.1.6', 'v0.1.7', f.deps)).toEqual({
       ok: true,
     })
-    expect(f.installs).toEqual([undefined])
+    expect(f.moves).toEqual([{ tag: 'v0.1.7', fetch: true }])
   })
 
-  // A tag whose manifest lags (or a tree that will not load) must not become
-  // the code the daemon restarts onto.
-  test('reinstalls the old tag when the new tree reports the wrong version', async () => {
+  // A tag whose package version lags (or a tree that will not load) must not
+  // become the code the daemon restarts onto.
+  test('goes back to the old tag when the new tree reports the wrong version', async () => {
     const f = fake(async () => '0.1.6')
-    const r = await applyUpdate(src, '0.1.6', 'v0.1.7', f.deps)
+    const r = await applyUpdate(github, '0.1.6', 'v0.1.7', f.deps)
     expect(r).toMatchObject({ ok: false, rolledBack: true })
-    expect(f.installs).toEqual([undefined, 'v0.1.6'])
+    expect(f.moves.at(-1)).toEqual({ tag: 'v0.1.6', fetch: false })
   })
 
-  test('reinstalls the old tag when the new tree does not boot', async () => {
+  test('goes back to the old tag when the new tree does not boot', async () => {
     const f = fake(async () => {
       throw new Error('SyntaxError')
     })
-    const r = await applyUpdate(src, '0.1.6', 'v0.1.7', f.deps)
+    const r = await applyUpdate(github, '0.1.6', 'v0.1.7', f.deps)
     expect(r).toMatchObject({ ok: false, rolledBack: true })
     expect(!r.ok && r.error).toContain('SyntaxError')
-    expect(f.installs).toEqual([undefined, 'v0.1.6'])
+    expect(f.moves.at(-1)?.tag).toBe('v0.1.6')
+  })
+
+  test('a failed fetch rolls back and reports the git error', async () => {
+    const moves: string[] = []
+    const r = await applyUpdate(github, '0.1.6', 'v0.1.7', {
+      checkout: async (_s, tag, opts) => {
+        moves.push(tag)
+        if (opts.fetch) throw new Error('git fetch failed: offline')
+      },
+      smoke: async () => '0.1.6',
+    })
+    expect(r).toMatchObject({ ok: false, rolledBack: true })
+    expect(!r.ok && r.error).toContain('offline')
+    expect(moves).toEqual(['v0.1.7', 'v0.1.6'])
+  })
+
+  test('says so when the rollback fails too', async () => {
+    const r = await applyUpdate(github, '0.1.6', 'v0.1.7', {
+      checkout: async () => {
+        throw new Error('git broke')
+      },
+    })
+    expect(r).toMatchObject({ ok: false, rolledBack: false })
+    expect(!r.ok && r.error).toContain('rollback failed')
   })
 })
 
@@ -428,12 +547,22 @@ describe('autoUpdate config', () => {
 describe('update lock', () => {
   const now = new Date('2026-09-30T12:00:00Z')
 
-  // A focus event mid-install must not start the old daemon.
+  // A desk_start mid-install must not start the old daemon.
   test('startDaemon refuses while an update holds the lock', () => {
+    const opened: string[] = []
     takeUpdateLock(new Date())
-    expect(startDaemon()).toEqual({ updating: true, pid: 0 })
+    expect(startDaemon((root) => opened.push(root))).toEqual({
+      updating: true,
+    })
+    expect(opened).toEqual([])
     releaseUpdateLock()
     expect(updateLockHeld()).toBe(false)
+  })
+
+  test('with no daemon and no update, startDaemon opens one rex window', () => {
+    const opened: string[] = []
+    expect(startDaemon((root) => opened.push(root))).toEqual({})
+    expect(opened).toHaveLength(1)
   })
 
   test('a lock older than 10 minutes is stale and no longer blocks', () => {

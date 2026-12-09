@@ -1,18 +1,13 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { basename, dirname, join, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { isStaleClaim } from './claim'
 import type { TaskConfig } from './config'
-import {
-  herdrCall,
-  isAgentLive,
-  type ListedAgent,
-  type ListedWorkspace,
-  listedWorkspaces,
-  namedAgents,
-} from './herdr'
+import { type Agent, agentsIn } from './host'
+import { rexHost } from './rex'
 import { claimMaxAgeMs, runDirFor, spawnClaimPath } from './run'
+import { listWorktrees, type WorktreeEntry } from './worktree'
 
-/** A finished run dir or manager pane is kept this long before it is stale. */
+/** A finished run dir is kept this long before it is stale. */
 export const RETAIN_DAYS = 14
 const DAY_MS = 86_400_000
 const DAY_DIR = /^\d{4}-\d{2}-\d{2}$/
@@ -41,8 +36,6 @@ export type CleanupItem =
     }
   | { kind: 'rundir'; path: string; why: string }
   | { kind: 'lock'; path: string; maxAgeMs: number; why: string }
-  | { kind: 'pane'; paneId: string; agent: string; why: string }
-  | { kind: 'workspace'; workspaceId: string; label: string; why: string }
 
 type Kept = { what: string; why: string }
 
@@ -52,18 +45,6 @@ export type CleanupPlan = {
   kept: Kept[]
   /** Sources that could not be read; their candidates are neither listed nor removed. */
   unavailable: string[]
-}
-
-export type WorktreeEntry = {
-  path: string
-  branch?: string
-  /** Checked-out commit, from the porcelain `HEAD` line. */
-  head?: string
-  locked: boolean
-  /** Git reports the directory gone; `git worktree prune` drops the entry. */
-  prunable?: boolean
-  /** The repo's own checkout, always the first `git worktree list` entry. */
-  main: boolean
 }
 
 export type PrInfo = { state: string; headOid?: string }
@@ -80,10 +61,8 @@ export type Probe = {
   headOnRemote(path: string, rev?: string): Promise<boolean>
   /** `rev` (HEAD by default) is an ancestor of `oid`, the merged PR head. */
   headWithin(path: string, oid: string, rev?: string): Promise<boolean>
-  /** `null` when Herdr cannot be asked. */
-  agents(): Promise<ListedAgent[] | null>
-  /** `null` when Herdr cannot be asked. */
-  workspaces(): Promise<ListedWorkspace[] | null>
+  /** Agents the desk started that are running; `null` when the host cannot be asked. */
+  agents(): Promise<Agent[] | null>
 }
 
 async function run(
@@ -102,34 +81,8 @@ async function run(
   }
 }
 
-export function parseWorktrees(porcelain: string): WorktreeEntry[] {
-  const out: WorktreeEntry[] = []
-  for (const block of porcelain.split(/\n\s*\n/)) {
-    let path = ''
-    let branch: string | undefined
-    let head: string | undefined
-    let locked = false
-    let prunable = false
-    for (const line of block.split('\n')) {
-      if (line.startsWith('worktree ')) path = line.slice(9)
-      else if (line.startsWith('HEAD ')) head = line.slice(5)
-      else if (line.startsWith('branch refs/heads/'))
-        branch = line.slice('branch refs/heads/'.length)
-      else if (line === 'locked' || line.startsWith('locked ')) locked = true
-      else if (line === 'prunable' || line.startsWith('prunable '))
-        prunable = true
-    }
-    if (path)
-      out.push({ path, branch, head, locked, prunable, main: out.length === 0 })
-  }
-  return out
-}
-
 export const realProbe: Probe = {
-  async worktrees(repo) {
-    const r = await run(['git', 'worktree', 'list', '--porcelain'], repo)
-    return r.ok ? parseWorktrees(r.out) : []
-  },
+  worktrees: listWorktrees,
   async pr(repo, branch) {
     const r = await run(
       ['gh', 'pr', 'view', branch, '--json', 'state,headRefOid'],
@@ -174,44 +127,11 @@ export const realProbe: Probe = {
   },
   async agents() {
     try {
-      return namedAgents(await herdrCall(['agent', 'list']))
+      return (await rexHost().state()).agents
     } catch {
       return null
     }
   },
-  async workspaces() {
-    try {
-      return listedWorkspaces(await herdrCall(['workspace', 'list']))
-    } catch {
-      return null
-    }
-  },
-}
-
-/** `path` is `dir` or somewhere inside it. */
-function isWithin(path: string, dir: string): boolean {
-  return path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep)
-}
-
-/** Liveness by Herdr's status alone: a working agent never loses its pane. */
-const byStatus = () => true
-
-/**
- * Finished agents still sitting in a worktree the plan removes. Their pane
- * would outlive the checkout it was opened on, so it closes first.
- */
-function panesIn(path: string, agents: ListedAgent[]): CleanupItem[] {
-  return agents
-    .filter(
-      (a) =>
-        a.paneId && a.cwd && !isAgentLive(a, byStatus) && isWithin(a.cwd, path),
-    )
-    .map((a) => ({
-      kind: 'pane',
-      paneId: a.paneId as string,
-      agent: a.name,
-      why: `agent ${a.status ?? 'gone'}, worktree removed`,
-    }))
 }
 
 /**
@@ -226,12 +146,13 @@ async function judgeWorktree(
   repo: string,
   wt: WorktreeEntry,
   probe: Probe,
-  liveCwds: string[],
+  agents: Agent[],
 ): Promise<{ remove: boolean; why: string }> {
   if (wt.main) return { remove: false, why: 'main checkout' }
   if (wt.locked) return { remove: false, why: 'locked' }
-  if (liveCwds.some((cwd) => isWithin(cwd, wt.path)))
-    return { remove: false, why: 'agent still live' }
+  // Under rex a listed agent is a running one: its terminal closes when it exits.
+  if (agentsIn(agents, wt.path).length > 0)
+    return { remove: false, why: 'agent still running' }
 
   const pr = await probe.pr(repo, wt.branch ?? '')
   if (!pr) return { remove: false, why: 'no PR, or PR state unknown' }
@@ -317,100 +238,7 @@ export function staleRunDirs(
   return { stale, kept }
 }
 
-type SpawnRecord = { agent?: string; paneId?: string; startedAt?: string }
-
-/**
- * Panes the desk opened (recorded in `spawn.json`) whose agent has finished.
- * A pane is only stale once its run is past retention *and* Herdr reports the
- * agent under that name in that pane as no longer live.
- */
-function stalePanes(
-  runDirs: string[],
-  agents: ListedAgent[],
-  now: Date,
-): CleanupItem[] {
-  const cutoff = now.getTime() - RETAIN_DAYS * DAY_MS
-  const out: CleanupItem[] = []
-  const seen = new Set<string>()
-  for (const dir of runDirs) {
-    let rec: SpawnRecord
-    try {
-      rec = JSON.parse(readFileSync(join(dir, 'spawn.json'), 'utf8'))
-    } catch {
-      continue
-    }
-    const started = Date.parse(rec.startedAt ?? '')
-    if (!rec.agent || !rec.paneId || Number.isNaN(started)) continue
-    if (started >= cutoff || seen.has(rec.paneId)) continue
-    const agent = agents.find(
-      (a) => a.name === rec.agent && a.paneId === rec.paneId,
-    )
-    if (!agent || isAgentLive(agent)) continue
-    seen.add(rec.paneId)
-    out.push({
-      kind: 'pane',
-      paneId: rec.paneId,
-      agent: rec.agent,
-      why: `agent ${agent.status ?? 'gone'}, run ${basename(dir)}`,
-    })
-  }
-  return out
-}
-
 export type CleanupDesk = { repo: string; tasks: TaskConfig[] }
-
-/** `<repo> local:<job>` / `<repo> desk:<job>`: the label a desk lane is opened with. */
-function isLaneLabel(label: string | undefined, repo: string): boolean {
-  if (!label) return false
-  const prefix = `${basename(repo)} `
-  if (!label.startsWith(prefix)) return false
-  const job = label.slice(prefix.length)
-  return /^(local|desk):\S+$/.test(job)
-}
-
-/**
- * Lane workspaces left behind once their worktree is gone.
- *
- * A lane that crashed, or whose pane closed first, never closes its own
- * workspace. It is only ever listed when it has *zero* panes (a count Herdr
- * must state: an absent count is unknown, not zero), its label is a desk lane
- * of this repo, and no live worktree sits at its path. Anything with a pane or
- * a foreign label is left alone, however empty it looks.
- */
-export async function planWorkspaces(
-  desks: CleanupDesk[],
-  probe: Probe = realProbe,
-  exists: (p: string) => boolean = existsSync,
-): Promise<{ items: CleanupItem[]; unavailable: boolean }> {
-  const workspaces = await probe.workspaces()
-  if (!workspaces) return { items: [], unavailable: true }
-  const items: CleanupItem[] = []
-  const claimed = new Set<string>()
-  for (const desk of desks) {
-    const candidates = workspaces.filter(
-      (w) =>
-        !claimed.has(w.workspaceId) &&
-        w.paneCount === 0 &&
-        isLaneLabel(w.label, desk.repo),
-    )
-    if (candidates.length === 0) continue
-    const live = new Set(
-      (await probe.worktrees(desk.repo)).map((wt) => wt.path),
-    )
-    for (const w of candidates) {
-      const path = w.checkoutPath ?? w.cwd
-      if (path && (live.has(path) || exists(path))) continue
-      claimed.add(w.workspaceId)
-      items.push({
-        kind: 'workspace',
-        workspaceId: w.workspaceId,
-        label: w.label as string,
-        why: 'no panes, no worktree',
-      })
-    }
-  }
-  return { items, unavailable: false }
-}
 
 /**
  * What a cleanup would remove. Pure read: this is what `--dry-run` prints and
@@ -423,20 +251,11 @@ export async function planCleanup(
 ): Promise<CleanupPlan> {
   const plan: CleanupPlan = { items: [], kept: [], unavailable: [] }
   const agents = await probe.agents()
-  if (!agents) plan.unavailable.push('herdr agents (panes not checked)')
-  const liveCwds = (agents ?? [])
-    .filter((a) => isAgentLive(a) && a.cwd)
-    .map((a) => a.cwd as string)
+  if (!agents) plan.unavailable.push('rex agents (worktrees not checked)')
 
-  const expired: string[] = []
   for (const desk of desks) {
     const listed = await probe.worktrees(desk.repo)
-    // A prunable entry's directory is already gone; apply prunes it first,
-    // and a finished pane left in it closes.
-    for (const gone of listed) {
-      if (gone.prunable && gone.branch?.startsWith(DESK_BRANCH) && agents)
-        plan.items.push(...panesIn(gone.path, agents))
-    }
+    // A prunable entry's directory is already gone; apply prunes it first.
     const worktrees = listed.filter((w) => !w.prunable)
     const checkedOut = new Set(worktrees.map((w) => w.branch))
     const removable = new Set<string>()
@@ -444,7 +263,10 @@ export async function planCleanup(
       // Only worktrees the desk made; anything else is not ours to judge.
       const branch = wt.branch
       if (!branch?.startsWith(DESK_BRANCH)) continue
-      const verdict = await judgeWorktree(desk.repo, wt, probe, liveCwds)
+      // Without the agent list a live one cannot be ruled out, so keep it.
+      const verdict = agents
+        ? await judgeWorktree(desk.repo, wt, probe, agents)
+        : { remove: false, why: 'agents unavailable' }
       if (verdict.remove) {
         plan.items.push({
           kind: 'worktree',
@@ -453,7 +275,6 @@ export async function planCleanup(
           branch,
           why: verdict.why,
         })
-        if (agents) plan.items.push(...panesIn(wt.path, agents))
         removable.add(branch)
       } else {
         plan.kept.push({ what: wt.path, why: verdict.why })
@@ -501,7 +322,6 @@ export async function planCleanup(
       for (const path of stale) dirs.add(path)
     }
     for (const path of [...dirs].sort()) {
-      expired.push(path)
       plan.items.push({
         kind: 'rundir',
         path,
@@ -509,19 +329,6 @@ export async function planCleanup(
       })
     }
   }
-  if (agents) {
-    const planned = new Set(
-      plan.items.flatMap((i) => (i.kind === 'pane' ? [i.paneId] : [])),
-    )
-    plan.items.push(
-      ...stalePanes(expired, agents, now).filter(
-        (i) => i.kind !== 'pane' || !planned.has(i.paneId),
-      ),
-    )
-  }
-  const orphans = await planWorkspaces(desks, probe)
-  if (orphans.unavailable) plan.unavailable.push('herdr workspaces')
-  plan.items.push(...orphans.items)
   return plan
 }
 
@@ -530,24 +337,16 @@ export type CleanupResult = {
   failed: Array<{ item: CleanupItem; error: string }>
 }
 
-/** Panes close before their worktree goes, and a branch only once it is free. */
+/** A branch is deleted only once its worktree is gone. */
 const APPLY_ORDER: Record<CleanupItem['kind'], number> = {
-  pane: 0,
-  worktree: 1,
-  branch: 2,
-  lock: 3,
-  rundir: 4,
-  workspace: 5,
+  worktree: 0,
+  branch: 1,
+  lock: 2,
+  rundir: 3,
 }
 
 async function removeItem(item: CleanupItem): Promise<void> {
   switch (item.kind) {
-    case 'pane':
-      await herdrCall(['pane', 'close', item.paneId])
-      return
-    case 'workspace':
-      await herdrCall(['workspace', 'close', item.workspaceId])
-      return
     case 'rundir':
       rmSync(item.path, { recursive: true })
       return
@@ -626,10 +425,6 @@ function describeItem(item: CleanupItem): string {
       return `run dir   ${item.path}  (${item.why})`
     case 'lock':
       return `lock      ${item.path}  (${item.why})`
-    case 'workspace':
-      return `workspace ${item.workspaceId}  (${item.label}, ${item.why})`
-    case 'pane':
-      return `pane      ${item.paneId}  (${item.agent}, ${item.why})`
     default: {
       const never: never = item
       return String(never)
@@ -652,7 +447,7 @@ export function formatCleanup(plan: CleanupPlan, dryRun: boolean): string {
   }
   for (const u of plan.unavailable) lines.push('', `unavailable: ${u}`)
   if (dryRun && plan.items.length > 0)
-    lines.push('', 'dry run — `herdr-desk cleanup` removes exactly this')
+    lines.push('', 'dry run: `herdr-desk cleanup` removes exactly this')
   return lines.join('\n')
 }
 
@@ -661,17 +456,4 @@ export function formatResult(result: CleanupResult): string {
   for (const f of result.failed)
     lines.push(`  failed: ${describeItem(f.item)}  — ${f.error}`)
   return lines.join('\n')
-}
-
-/**
- * Close orphan lane workspaces and nothing else. This is what the daemon runs
- * each tick, so it is idempotent: a closed workspace is no longer listed, and
- * a Herdr that cannot be asked is a no-op rather than an error.
- */
-export async function reclaimOrphanWorkspaces(
-  desks: CleanupDesk[],
-  probe: Probe = realProbe,
-): Promise<CleanupResult> {
-  const { items } = await planWorkspaces(desks, probe)
-  return applyCleanup({ items, kept: [], unavailable: [] })
 }

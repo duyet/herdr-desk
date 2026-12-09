@@ -35,7 +35,6 @@ function sample(
       memAvailable: 8e9,
       memTotal: 16e9,
       agents: 2,
-      busy: 1,
       running: 1,
     },
     budget: { maxLoadPerCore: 1.5, minMemAvailable: 3e9, maxAgents: 6 },
